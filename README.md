@@ -8,7 +8,7 @@ Documentation on how to use this repository is posted at:
 
 osdcloud.live Privacy Policy is shared with OSDCloud. Please review the Privacy statement at:
 
-<https://github.com/OSDeploy/OSDCloud/blob/main/PRIVACY.md>
+<https://github.com/RecastSoftware/RecastOSDCloud/blob/main/PRIVACY.md>
 
 ## Overview
 
@@ -44,7 +44,7 @@ If no USB volume qualifies, the existing `%TEMP%` destinations are used:
 
 The Temp fallback uses `amd64` or `arm64` for both collections. The device folder suffix includes the Windows build number and update revision, such as `26100.9168`. For example, Windows drivers are exported to `%TEMP%\ExportOEM\modeldrivers-amd64\Contoso_X1_Model_One_26100.9168`; WinPE drivers use the parallel `winpedrivers-amd64` path. Each device folder contains class and manufacturer subfolders with the exported driver packages.
 
-The script requires administrator privileges, displays a diagnostic-data consent notice, and writes a transcript under `%SystemRoot%\Temp`. Review the [OSDCloud privacy policy](https://github.com/OSDeploy/OSDCloud/blob/main/PRIVACY.md) before running it.
+The script requires administrator privileges, displays a diagnostic-data consent notice, and writes a transcript under `%SystemRoot%\Temp`. Review the [OSDCloud privacy policy](https://github.com/RecastSoftware/RecastOSDCloud/blob/main/PRIVACY.md) before running it.
 
 ## What to expect during testing
 

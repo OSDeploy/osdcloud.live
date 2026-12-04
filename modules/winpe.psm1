@@ -6,10 +6,19 @@ WinPE environment setup and configuration functions.
 Functions for configuring the Windows PE environment, including execution policy,
 environment variables, package management, and tool installation.
 
-Recommended execution order for initial setup:
+Every Test-* function returns $true or $false. With -Interactive it also writes one
+aligned status line. Every Repair-*/Update-* function tests first and repairs only
+when needed. With -Interactive it writes the current state, the repair action taken,
+and the result.
 
+Console output helpers:
+    - Write-WinpeSection        section heading
+    - Write-WinpeResult         status line (pass, fail, warn, info, repair)
+    - Write-WinpeInfo           label/value line
+    - Write-WinpeDeviceSummary  device, firmware, disk and network overview
+    - Write-WinpeSummary        totals, elapsed time, next step and log path
 
-Additional functions (can be run after the core setup above):
+Additional functions (can be run after the core setup):
     - winpe-InstallPowerShellModule -Name <ModuleName>
     - winpe-InstallDotNetCore
     - winpe-InstallZip
@@ -17,7 +26,232 @@ Additional functions (can be run after the core setup above):
 .NOTES
 Functions are designed to be idempotent and can be safely re-run.
 Most functions will skip if the target is already configured/installed.
+This file is kept ASCII only. Non-ASCII glyphs are built from [char] codes so the
+output is the same however the file is downloaded or saved.
 #>
+
+#region Console Output
+$script:WinpeGlyph = @{
+    Pass   = [string][char]0x2713   # check mark
+    Fail   = [string][char]0x2717   # ballot x
+    Warn   = '!'
+    Info   = 'i'
+    Repair = [string][char]0x2192   # right arrow
+}
+$script:WinpeDot = [string][char]0x00B7      # middle dot
+$script:WinpeRule = [string][char]0x2500     # box drawing horizontal
+$script:WinpeWidth = 72
+$script:WinpeLabelWidth = 30
+$script:WinpeResults = New-Object -TypeName System.Collections.Generic.List[object]
+
+function Write-WinpeSection {
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory = $true)]
+        [string]
+        $Title
+    )
+    $ruleLength = [math]::Max(3, $script:WinpeWidth - $Title.Length - 3)
+    Write-Host ''
+    Write-Host -ForegroundColor Cyan -NoNewline "  $Title "
+    Write-Host -ForegroundColor DarkGray ($script:WinpeRule * $ruleLength)
+}
+
+function Write-WinpeResult {
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory = $true, Position = 0)]
+        [ValidateSet('Pass', 'Fail', 'Warn', 'Info', 'Repair')]
+        [string]
+        $Status,
+
+        [Parameter(Mandatory = $true, Position = 1)]
+        [string]
+        $Name,
+
+        [Parameter(Position = 2)]
+        [string]
+        $Detail,
+
+        [string[]]
+        $Hint,
+
+        [System.Management.Automation.SwitchParameter]
+        $NoRecord
+    )
+    switch ($Status) {
+        'Pass'   { $glyphColor = 'Green';    $detailColor = 'DarkGray' }
+        'Fail'   { $glyphColor = 'Red';      $detailColor = 'Yellow' }
+        'Warn'   { $glyphColor = 'Yellow';   $detailColor = 'Yellow' }
+        'Info'   { $glyphColor = 'DarkGray'; $detailColor = 'DarkGray' }
+        'Repair' { $glyphColor = 'Cyan';     $detailColor = 'DarkCyan' }
+    }
+    Write-Host -ForegroundColor $glyphColor -NoNewline "  $($script:WinpeGlyph[$Status])  "
+    if ([string]::IsNullOrWhiteSpace($Detail)) {
+        Write-Host -ForegroundColor Gray $Name
+    }
+    else {
+        Write-Host -ForegroundColor Gray -NoNewline $Name.PadRight($script:WinpeLabelWidth)
+        Write-Host -ForegroundColor $detailColor $Detail
+    }
+    foreach ($line in $Hint) {
+        if (-not [string]::IsNullOrWhiteSpace($line)) {
+            Write-Host -ForegroundColor DarkGray "     $(' ' * $script:WinpeLabelWidth)$line"
+        }
+    }
+    if (-not $NoRecord -and $Status -ne 'Info') {
+        $script:WinpeResults.Add([pscustomobject]@{
+                Status = $Status
+                Name   = $Name
+                Detail = $Detail
+            })
+    }
+}
+
+function Write-WinpeInfo {
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory = $true, Position = 0)]
+        [string]
+        $Name,
+
+        [Parameter(Position = 1)]
+        [AllowEmptyString()]
+        [AllowNull()]
+        [string]
+        $Value,
+
+        [System.ConsoleColor]
+        $Color = 'White'
+    )
+    if ([string]::IsNullOrWhiteSpace($Value)) {
+        $Value = 'Unknown'
+        $Color = 'DarkGray'
+    }
+    Write-Host -ForegroundColor DarkGray -NoNewline "     $($Name.PadRight($script:WinpeLabelWidth))"
+    Write-Host -ForegroundColor $Color $Value
+}
+
+function Write-WinpeError {
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory = $true)]
+        [string]
+        $Name,
+
+        $ErrorRecord
+    )
+    Write-Host -ForegroundColor Red "  $($script:WinpeGlyph.Fail)  $Name failed"
+    if ($ErrorRecord) {
+        Write-Host -ForegroundColor DarkGray "     $ErrorRecord"
+    }
+}
+
+function Write-WinpeSummary {
+    [CmdletBinding()]
+    param (
+        [datetime]
+        $StartTime,
+
+        # Log file to show at the end
+        [string]
+        $LogPath,
+
+        # Command to suggest when checks failed
+        [string]
+        $NextStep
+    )
+    $passed = @($script:WinpeResults | Where-Object { $_.Status -eq 'Pass' }).Count
+    $failed = @($script:WinpeResults | Where-Object { $_.Status -eq 'Fail' }).Count
+    $warned = @($script:WinpeResults | Where-Object { $_.Status -eq 'Warn' }).Count
+    $repaired = @($script:WinpeResults | Where-Object { $_.Status -eq 'Repair' }).Count
+    $separator = "  $($script:WinpeDot)  "
+
+    Write-Host ''
+    Write-Host -ForegroundColor DarkGray ('  ' + ($script:WinpeRule * ($script:WinpeWidth - 2)))
+    Write-Host -NoNewline '  '
+    Write-Host -ForegroundColor Green -NoNewline "$passed passed"
+    if ($warned -gt 0) {
+        Write-Host -ForegroundColor DarkGray -NoNewline $separator
+        Write-Host -ForegroundColor Yellow -NoNewline "$warned warning$(if ($warned -ne 1) { 's' })"
+    }
+    Write-Host -ForegroundColor DarkGray -NoNewline $separator
+    if ($failed -gt 0) {
+        Write-Host -ForegroundColor Red -NoNewline "$failed failed"
+    }
+    else {
+        Write-Host -ForegroundColor DarkGray -NoNewline '0 failed'
+    }
+    if ($repaired -gt 0) {
+        Write-Host -ForegroundColor DarkGray -NoNewline $separator
+        Write-Host -ForegroundColor Cyan -NoNewline "$repaired repaired"
+    }
+    if ($StartTime) {
+        $elapsed = [math]::Round(((Get-Date) - $StartTime).TotalSeconds, 1)
+        Write-Host -ForegroundColor DarkGray -NoNewline "$separator$elapsed s"
+    }
+    Write-Host ''
+    if ($failed -gt 0) {
+        foreach ($item in ($script:WinpeResults | Where-Object { $_.Status -eq 'Fail' })) {
+            Write-Host -ForegroundColor DarkGray -NoNewline "  $($script:WinpeGlyph.Fail) "
+            Write-Host -ForegroundColor Gray $item.Name
+        }
+        if ($NextStep) {
+            Write-Host -ForegroundColor DarkGray -NoNewline '  Next  '
+            Write-Host -ForegroundColor Cyan $NextStep
+        }
+    }
+    if ($LogPath) {
+        Write-Host -ForegroundColor DarkGray "  Log   $LogPath"
+    }
+    Write-Host ''
+}
+
+function Format-WinpeText {
+    param (
+        $Value
+    )
+    if ($null -eq $Value) { return '' }
+    return ([string]$Value -replace '\s+', ' ').Trim()
+}
+
+function Get-WinpeCimInstance {
+    param (
+        [Parameter(Mandatory = $true)]
+        [string]
+        $ClassName,
+
+        [string]
+        $Namespace = 'root/cimv2',
+
+        [string]
+        $Filter
+    )
+    try {
+        if ($Filter) {
+            Get-CimInstance -ClassName $ClassName -Namespace $Namespace -Filter $Filter -ErrorAction Stop
+        }
+        else {
+            Get-CimInstance -ClassName $ClassName -Namespace $Namespace -ErrorAction Stop
+        }
+    }
+    catch {
+        $null
+    }
+}
+
+function Format-WinpeTimeSpan {
+    param (
+        [double]
+        $Seconds
+    )
+    $span = [timespan]::FromSeconds([math]::Abs($Seconds))
+    if ($span.TotalDays -ge 1) { return '{0}d {1}h' -f [math]::Floor($span.TotalDays), $span.Hours }
+    if ($span.TotalHours -ge 1) { return '{0}h {1}m' -f [math]::Floor($span.TotalHours), $span.Minutes }
+    if ($span.TotalMinutes -ge 1) { return '{0}m {1}s' -f [math]::Floor($span.TotalMinutes), $span.Seconds }
+    return '{0}s' -f [math]::Round($span.TotalSeconds)
+}
+#endregion
 
 #region Helpers
 function Invoke-WinpeDownload {
@@ -43,7 +277,7 @@ function Invoke-WinpeDownload {
         if ($LASTEXITCODE -eq 0 -and (Test-Path $Destination)) {
             return
         }
-        Write-Host -ForegroundColor Yellow "[!] curl download failed with exit code $LASTEXITCODE, retrying"
+        Write-Host -ForegroundColor DarkYellow "     curl download failed with exit code $LASTEXITCODE, retrying"
     }
 
     $bitsDllPath = Join-Path $env:SystemRoot 'System32\QMgr.dll'
@@ -51,19 +285,197 @@ function Invoke-WinpeDownload {
     if (Test-Path $bitsDllPath) {
         $bitsCommand = Get-Command -Name Start-BitsTransfer -Module BitsTransfer -ErrorAction SilentlyContinue
     }
-    else {
-        # Write-Host -ForegroundColor Yellow "[!] QMgr.dll not found; skipping Start-BitsTransfer"
-    }
     if ($bitsCommand) {
         try {
             Start-BitsTransfer -Source $Uri -Destination $Destination -ErrorAction Stop
             return
         }
         catch {
-            Write-Host -ForegroundColor Yellow "[!] Start-BitsTransfer failed, retrying with Invoke-WebRequest"
+            Write-Host -ForegroundColor DarkYellow "     Start-BitsTransfer failed, retrying with Invoke-WebRequest"
         }
     }
-    Invoke-WebRequest -UseBasicParsing -Uri $Uri -OutFile $Destination -ErrorAction Stop
+    $progressPreferenceSaved = $ProgressPreference
+    $ProgressPreference = 'SilentlyContinue'
+    try {
+        Invoke-WebRequest -UseBasicParsing -Uri $Uri -OutFile $Destination -ErrorAction Stop
+    }
+    finally {
+        $ProgressPreference = $progressPreferenceSaved
+    }
+}
+
+function Invoke-WinpeWebProbe {
+    <#
+    Sends a HEAD request and reports whether the host answered, how long it took,
+    and the server time from the Date header. Any HTTP response counts as reachable.
+    #>
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory = $true)]
+        [string]
+        $Uri,
+
+        [int]
+        $TimeoutMs = 5000
+    )
+    $response = $null
+    $errorMessage = $null
+    $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
+    try {
+        $request = [System.Net.HttpWebRequest]::Create($Uri)
+        $request.Method = 'HEAD'
+        $request.Timeout = $TimeoutMs
+        $request.AllowAutoRedirect = $false
+        $response = $request.GetResponse()
+    }
+    catch {
+        $exception = $_.Exception
+        if ($exception.InnerException) { $exception = $exception.InnerException }
+        if ($exception -is [System.Net.WebException] -and $exception.Response) {
+            $response = $exception.Response
+        }
+        else {
+            $errorMessage = $exception.Message
+        }
+    }
+    $stopwatch.Stop()
+
+    $serverTimeUtc = $null
+    if ($response) {
+        $dateHeader = $response.Headers['Date']
+        if ($dateHeader) {
+            try {
+                $serverTimeUtc = [DateTimeOffset]::Parse($dateHeader, [System.Globalization.CultureInfo]::InvariantCulture).UtcDateTime
+            }
+            catch {
+                $serverTimeUtc = $null
+            }
+        }
+        $response.Close()
+    }
+
+    [pscustomobject]@{
+        Uri           = $Uri
+        Reachable     = [bool]$response
+        Milliseconds  = $stopwatch.ElapsedMilliseconds
+        ServerTimeUtc = $serverTimeUtc
+        LocalTimeUtc  = [DateTime]::UtcNow
+        Error         = $errorMessage
+    }
+}
+#endregion
+
+#region Device Summary
+function Write-WinpeDeviceSummary {
+    <#
+    Writes a read-only overview of the device and the WinPE session.
+    Nothing here is recorded as a pass or a failure.
+    #>
+    [CmdletBinding()]
+    param ()
+    $dot = " $($script:WinpeDot) "
+    $computerSystem = Get-WinpeCimInstance -ClassName Win32_ComputerSystem
+    $computerSystemProduct = Get-WinpeCimInstance -ClassName Win32_ComputerSystemProduct
+    $bios = Get-WinpeCimInstance -ClassName Win32_BIOS
+    $baseBoard = Get-WinpeCimInstance -ClassName Win32_BaseBoard
+    $processor = Get-WinpeCimInstance -ClassName Win32_Processor | Select-Object -First 1
+    $tpm = Get-WinpeCimInstance -ClassName Win32_Tpm -Namespace 'root/cimv2/Security/MicrosoftTpm'
+    #=================================================
+    Write-WinpeSection 'Device'
+    $manufacturer = Format-WinpeText $computerSystem.Manufacturer
+    $model = Format-WinpeText $computerSystem.Model
+    $productVersion = Format-WinpeText $computerSystemProduct.Version
+    if ($manufacturer -match 'Lenovo' -and $productVersion) {
+        # Lenovo reports the machine type in Model and the friendly name in Version
+        $model = "$productVersion ($model)"
+    }
+    Write-WinpeInfo 'Model' ("$manufacturer $model".Trim())
+
+    $productParts = @()
+    $boardProduct = Format-WinpeText $baseBoard.Product
+    $systemSku = Format-WinpeText $computerSystem.SystemSKUNumber
+    if ($boardProduct) { $productParts += $boardProduct }
+    if ($systemSku -and $systemSku -ne 'None') { $productParts += "SKU $systemSku" }
+    Write-WinpeInfo 'Product' ($productParts -join $dot)
+    Write-WinpeInfo 'Serial number' (Format-WinpeText $bios.SerialNumber)
+
+    $biosText = Format-WinpeText $bios.SMBIOSBIOSVersion
+    if ($bios.ReleaseDate) {
+        $biosText = "$biosText ($(([datetime]$bios.ReleaseDate).ToString('yyyy-MM-dd')))"
+    }
+    Write-WinpeInfo 'BIOS' $biosText
+
+    $firmwareType = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control' -Name PEFirmwareType -ErrorAction SilentlyContinue).PEFirmwareType
+    switch ($firmwareType) {
+        1 { $firmwareText = 'BIOS (Legacy)' }
+        2 { $firmwareText = 'UEFI' }
+        default {
+            # PEFirmwareType only exists in WinPE. In full Windows the SecureBoot key only exists on UEFI.
+            if (Test-Path -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\SecureBoot\State') { $firmwareText = 'UEFI' }
+            else { $firmwareText = 'Unknown firmware' }
+        }
+    }
+    $secureBoot = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\SecureBoot\State' -Name UEFISecureBootEnabled -ErrorAction SilentlyContinue).UEFISecureBootEnabled
+    if ($secureBoot -eq 1) { $firmwareText += "${dot}Secure Boot on" }
+    elseif ($secureBoot -eq 0) { $firmwareText += "${dot}Secure Boot off" }
+    Write-WinpeInfo 'Firmware' $firmwareText
+
+    if ($tpm) {
+        $tpmSpec = (([string]$tpm.SpecVersion) -split ',')[0].Trim()
+        $tpmText = "TPM $tpmSpec"
+        if ($tpm.ManufacturerIdTxt) { $tpmText += "$dot$(Format-WinpeText $tpm.ManufacturerIdTxt)" }
+        Write-WinpeInfo 'TPM' $tpmText
+    }
+    else {
+        Write-WinpeInfo 'TPM' 'Not detected' -Color Yellow
+    }
+
+    if ($processor) {
+        $processorText = Format-WinpeText $processor.Name
+        if ($processor.NumberOfCores) {
+            $processorText += "$dot$($processor.NumberOfCores) cores / $($processor.NumberOfLogicalProcessors) threads"
+        }
+        Write-WinpeInfo 'Processor' $processorText
+    }
+    if ($computerSystem.TotalPhysicalMemory) {
+        Write-WinpeInfo 'Memory' ('{0} GB' -f [math]::Round($computerSystem.TotalPhysicalMemory / 1GB, 1))
+    }
+
+    $disks = @(Get-WinpeCimInstance -ClassName Win32_DiskDrive | Sort-Object -Property Index)
+    if ($disks.Count -eq 0) {
+        Write-WinpeInfo 'Disks' 'No disks detected' -Color Yellow
+    }
+    foreach ($disk in $disks) {
+        $diskText = Format-WinpeText $disk.Model
+        if ($disk.Size) { $diskText += "$dot$([math]::Round($disk.Size / 1GB)) GB" }
+        if ($disk.InterfaceType) { $diskText += "$dot$($disk.InterfaceType)" }
+        Write-WinpeInfo "Disk $($disk.Index)" $diskText
+    }
+    #=================================================
+    Write-WinpeSection 'Session'
+    $currentVersion = Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction SilentlyContinue
+    $osText = ''
+    if ($currentVersion) {
+        $osText = "$($currentVersion.CurrentMajorVersionNumber).$($currentVersion.CurrentMinorVersionNumber).$($currentVersion.CurrentBuildNumber).$($currentVersion.UBR)"
+    }
+    if ($env:SystemDrive -eq 'X:') { $osText = "WinPE $osText" }
+    Write-WinpeInfo 'Windows' "$osText$dot$($env:PROCESSOR_ARCHITECTURE)"
+    Write-WinpeInfo 'PowerShell' ([string]$PSVersionTable.PSVersion)
+    Write-WinpeInfo 'Local time' "$((Get-Date).ToString('yyyy-MM-dd HH:mm:ss'))$dot$([System.TimeZoneInfo]::Local.Id)"
+
+    $adapters = @(Get-WinpeCimInstance -ClassName Win32_NetworkAdapterConfiguration -Filter 'IPEnabled = TRUE')
+    $hasAddress = $false
+    foreach ($adapter in $adapters) {
+        $ipv4 = @($adapter.IPAddress | Where-Object { $_ -match '^\d{1,3}(\.\d{1,3}){3}$' -and $_ -notmatch '^169\.254\.' })
+        if ($ipv4.Count -eq 0) { continue }
+        $hasAddress = $true
+        $networkText = "$($ipv4 -join ', ')$dot$(Format-WinpeText $adapter.Description)"
+        if ($adapter.DHCPEnabled) { $networkText += "${dot}DHCP" }
+        Write-WinpeInfo 'Network' $networkText
+    }
+    if (-not $hasAddress) {
+        Write-WinpeInfo 'Network' 'No IPv4 address assigned' -Color Yellow
+    }
 }
 #endregion
 
@@ -76,31 +488,20 @@ function Test-WinpePowerShellModuleDism {
     )
     #=================================================
     # Test
-    $success = $false
-    if (Get-Module -ListAvailable -Name "Dism") {
-        $success = $true
-    }
+    $module = Get-Module -ListAvailable -Name 'Dism' | Sort-Object Version -Descending | Select-Object -First 1
+    $success = [bool]$module
     #=================================================
     # Results
-    if (-not $Interactive) {
-        if ($success -eq $true) {
-            return $true
+    if ($Interactive) {
+        if ($success) {
+            Write-WinpeResult Pass 'DISM PowerShell module' "available [$($module.Version)]"
         }
         else {
-            return $false
+            Write-WinpeResult Fail 'DISM PowerShell module' 'missing (cannot be repaired online)' `
+                -Hint 'Add the ADK Optional Component WinPE-DismCmdlets to the boot image'
         }
     }
-    #=================================================
-    # Interactive Success
-    if ($success -eq $true) {
-        Write-Host -ForegroundColor Green "[✓] Dism PowerShell Module is available"
-        return $true
-    }
-    #=================================================
-    # Interactive Failure
-    Write-Host -ForegroundColor Gray "[✗] Dism PowerShell Module does NOT exist. This can NOT be repaired online."
-    Write-Host -ForegroundColor DarkGray "WinPE requires ADK Optional Component WinPE-DismCmdlets"
-    return $false
+    return $success
     #=================================================
 }
 function Test-WinpePowerShellModuleStorage {
@@ -111,32 +512,91 @@ function Test-WinpePowerShellModuleStorage {
     )
     #=================================================
     # Test
-    $success = $false
-    if (Get-Module -ListAvailable -Name "Storage") {
-        $success = $true
-    }
+    $module = Get-Module -ListAvailable -Name 'Storage' | Sort-Object Version -Descending | Select-Object -First 1
+    $success = [bool]$module
     #=================================================
     # Results
-    if (-not $Interactive) {
-        if ($success -eq $true) {
-            return $true
+    if ($Interactive) {
+        if ($success) {
+            Write-WinpeResult Pass 'Storage PowerShell module' "available [$($module.Version)]"
         }
         else {
-            return $false
+            Write-WinpeResult Fail 'Storage PowerShell module' 'missing (cannot be repaired online)' `
+                -Hint 'Add the ADK Optional Component WinPE-StorageWMI to the boot image'
         }
     }
+    return $success
     #=================================================
-    # Interactive Success
-    if ($success -eq $true) {
-        Write-Host -ForegroundColor Green "[✓] Storage PowerShell Module is available"
-        return $true
+}
+#endregion
+
+#region WinpeNetwork
+function Test-WinpeInternetConnection {
+    <#
+    Checks that the hosts OSDCloud downloads from answer over HTTPS.
+    This cannot be repaired from a script.
+    #>
+    [CmdletBinding()]
+    param (
+        [System.Management.Automation.SwitchParameter]
+        $Interactive
+    )
+    $endpoints = [ordered]@{
+        'PowerShell Gallery' = 'https://www.powershellgallery.com'
+        'GitHub'             = 'https://raw.githubusercontent.com'
     }
-    #=================================================
-    # Interactive Failure
-    Write-Host -ForegroundColor Gray "[✗] Storage PowerShell Module does NOT exist. This can NOT be repaired online."
-    Write-Host -ForegroundColor DarkGray "WinPE requires ADK Optional Component WinPE-StorageWMI"
-    return $false
-    #=================================================
+    $success = $true
+    foreach ($endpoint in $endpoints.GetEnumerator()) {
+        $probe = Invoke-WinpeWebProbe -Uri $endpoint.Value
+        if (-not $probe.Reachable) {
+            $success = $false
+        }
+        if ($Interactive) {
+            if ($probe.Reachable) {
+                Write-WinpeResult Pass $endpoint.Key "reachable $($script:WinpeDot) $($probe.Milliseconds) ms"
+            }
+            else {
+                Write-WinpeResult Fail $endpoint.Key 'unreachable' -Hint @($endpoint.Value, $probe.Error)
+            }
+        }
+    }
+    return $success
+}
+
+function Test-WinpeNetworkTime {
+    <#
+    Compares the device clock with the Date header of a trusted HTTPS host.
+    A clock that is wrong by more than 5 minutes breaks TLS, Autopilot and activation.
+    This is reported as a warning because it is not repaired automatically.
+    #>
+    [CmdletBinding()]
+    param (
+        [System.Management.Automation.SwitchParameter]
+        $Interactive,
+
+        [int]
+        $ToleranceSeconds = 300
+    )
+    $probe = Invoke-WinpeWebProbe -Uri 'https://www.powershellgallery.com'
+    if (-not $probe.ServerTimeUtc) {
+        if ($Interactive) {
+            Write-WinpeResult Warn 'Clock accuracy' 'could not read network time'
+        }
+        return $false
+    }
+    $offsetSeconds = ($probe.LocalTimeUtc - $probe.ServerTimeUtc).TotalSeconds
+    $success = [math]::Abs($offsetSeconds) -le $ToleranceSeconds
+    if ($Interactive) {
+        if ($success) {
+            Write-WinpeResult Pass 'Clock accuracy' "in sync with network time $($script:WinpeDot) offset $(Format-WinpeTimeSpan $offsetSeconds)"
+        }
+        else {
+            if ($offsetSeconds -gt 0) { $direction = 'ahead of' } else { $direction = 'behind' }
+            Write-WinpeResult Warn 'Clock accuracy' "$(Format-WinpeTimeSpan $offsetSeconds) $direction network time" `
+                -Hint 'TLS, Autopilot and activation can fail when the clock is wrong'
+        }
+    }
+    return $success
 }
 #endregion
 
@@ -149,38 +609,25 @@ function Test-WinpeExecutionPolicyBypass {
     )
     #=================================================
     # Test
-    $success = $false
     try {
         $executionPolicy = Get-ExecutionPolicy -ErrorAction Stop
     }
     catch {
-        Write-Host -ForegroundColor Red "[✗] $($MyInvocation.MyCommand.Name)"
-        Write-Host -ForegroundColor Red $_
+        Write-WinpeError -Name $MyInvocation.MyCommand.Name -ErrorRecord $_
         throw
     }
-    if ($executionPolicy -eq 'Bypass') {
-        $success = $true
-    }
+    $success = ($executionPolicy -eq 'Bypass')
     #=================================================
     # Results
-    if (-not $Interactive) {
-        if ($success -eq $true) {
-            return $true
+    if ($Interactive) {
+        if ($success) {
+            Write-WinpeResult Pass 'Execution policy' 'Bypass'
         }
         else {
-            return $false
+            Write-WinpeResult Fail 'Execution policy' "$executionPolicy (expected Bypass)"
         }
     }
-    #=================================================
-    # Interactive Success
-    if ($success -eq $true) {
-        Write-Host -ForegroundColor Green "[✓] PowerShell Execution Policy is set to Bypass"
-        return $true
-    }
-    #=================================================
-    # Interactive Failure
-    Write-Host -ForegroundColor Gray "[✗] PowerShell Execution Policy is NOT set to Bypass [$executionPolicy]"
-    return $false
+    return $success
     #=================================================
 }
 function Repair-WinpeExecutionPolicyBypass {
@@ -195,21 +642,18 @@ function Repair-WinpeExecutionPolicyBypass {
     #=================================================
     # Success
     if ($results -eq $true) {
+        if ($Interactive) { $null = Test-WinpeExecutionPolicyBypass -Interactive }
         return
     }
     #=================================================
     # Repair
-    Write-Host -ForegroundColor DarkGray "[→] $($MyInvocation.MyCommand.Name)"
+    if ($Interactive) { Write-WinpeResult Repair 'Execution policy' 'Setting to Bypass' }
     try {
         Set-ExecutionPolicy -ExecutionPolicy Bypass -Force -ErrorAction Stop
     }
     catch {
-        Write-Host -ForegroundColor Red "[✗] $($MyInvocation.MyCommand.Name)"
-        Write-Host -ForegroundColor Red $_
+        Write-WinpeError -Name $MyInvocation.MyCommand.Name -ErrorRecord $_
         throw
-    }
-    finally {
-        Remove-Variable -Name executionPolicy -ErrorAction SilentlyContinue
     }
     #=================================================
     # Test Again
@@ -224,6 +668,16 @@ function Repair-WinpeExecutionPolicyBypass {
 #endregion
 
 #region WinpeUserShellFolders
+function Get-WinpeUserShellFolderList {
+    @(
+        "$env:ProgramFiles\WindowsPowerShell\Scripts",
+        "$env:UserProfile\AppData\Local",
+        "$env:UserProfile\AppData\Roaming",
+        "$env:UserProfile\Desktop",
+        "$env:UserProfile\Documents\WindowsPowerShell",
+        "$env:SystemRoot\system32\WindowsPowerShell\v1.0\Scripts"
+    )
+}
 function Test-WinpeUserShellFolders {
     [CmdletBinding()]
     param (
@@ -232,48 +686,23 @@ function Test-WinpeUserShellFolders {
     )
     #=================================================
     # Requirements
-    $requiredFolders = @(
-        "$env:ProgramFiles\WindowsPowerShell\Scripts",
-        "$env:UserProfile\AppData\Local",
-        "$env:UserProfile\AppData\Roaming",
-        "$env:UserProfile\Desktop",
-        "$env:UserProfile\Documents\WindowsPowerShell",
-        "$env:SystemRoot\system32\WindowsPowerShell\v1.0\Scripts"
-    )
+    $requiredFolders = Get-WinpeUserShellFolderList
     #=================================================
     # Test
-    $success = $true
-    foreach ($folder in $requiredFolders) {
-        if (-not (Test-Path -Path $folder)) {
-            $success = $false
-        }
-    }
+    $missingFolders = @($requiredFolders | Where-Object { -not (Test-Path -Path $_) })
+    $success = ($missingFolders.Count -eq 0)
     #=================================================
     # Results
-    if (-not $Interactive) {
-        if ($success -eq $true) {
-            return $true
+    if ($Interactive) {
+        $present = $requiredFolders.Count - $missingFolders.Count
+        if ($success) {
+            Write-WinpeResult Pass 'User shell folders' "$present of $($requiredFolders.Count) present"
         }
         else {
-            return $false
+            Write-WinpeResult Fail 'User shell folders' "$present of $($requiredFolders.Count) present, missing:" -Hint $missingFolders
         }
     }
-    #=================================================
-    # Interactive Success
-    if ($success -eq $true) {
-        Write-Host -ForegroundColor Green "[✓] User Shell Folders exist"
-        return $true
-    }
-    #=================================================
-    # Interactive Failure
-    Write-Host -ForegroundColor Gray "[✗] User Shell Folders do NOT exist"
-    foreach ($item in $requiredFolders) {
-        if (Test-Path -Path $item) {
-            continue
-        }
-        Write-Host -ForegroundColor DarkGray $item
-    }
-    return $false
+    return $success
     #=================================================
 }
 function Repair-WinpeUserShellFolders {
@@ -284,38 +713,27 @@ function Repair-WinpeUserShellFolders {
     )
     #=================================================
     # Requirements
-    $requiredFolders = @(
-        "$env:ProgramFiles\WindowsPowerShell\Scripts",
-        "$env:UserProfile\AppData\Local",
-        "$env:UserProfile\AppData\Roaming",
-        "$env:UserProfile\Desktop",
-        "$env:UserProfile\Documents\WindowsPowerShell",
-        "$env:SystemRoot\system32\WindowsPowerShell\v1.0\Scripts"
-    )
+    $requiredFolders = Get-WinpeUserShellFolderList
     #=================================================
     # Test
     $results = Test-WinpeUserShellFolders
     #=================================================
     # Success
     if ($results -eq $true) {
+        if ($Interactive) { $null = Test-WinpeUserShellFolders -Interactive }
         return
     }
     #=================================================
     # Repair
-    Write-Host -ForegroundColor DarkGray "[→] $($MyInvocation.MyCommand.Name)"
-    foreach ($item in $requiredFolders) {
-        if (Test-Path -Path $item) {
-            continue
+    $missingFolders = @($requiredFolders | Where-Object { -not (Test-Path -Path $_) })
+    if ($Interactive) { Write-WinpeResult Repair 'User shell folders' "Creating $($missingFolders.Count) folder(s)" }
+    foreach ($item in $missingFolders) {
+        try {
+            $null = New-Item -Path $item -ItemType Directory -Force -ErrorAction Stop
         }
-        else {
-            try {
-                $null = New-Item -Path $item -ItemType Directory -Force -ErrorAction Stop
-            }
-            catch {
-                Write-Host -ForegroundColor Red "[✗] $($MyInvocation.MyCommand.Name)"
-                Write-Host -ForegroundColor Red $_
-                throw
-            }
+        catch {
+            Write-WinpeError -Name $MyInvocation.MyCommand.Name -ErrorRecord $_
+            throw
         }
     }
     #=================================================
@@ -331,6 +749,14 @@ function Repair-WinpeUserShellFolders {
 #endregion
 
 #region WinpeRegistryEnvironment
+function Get-WinpeRequiredEnvironment {
+    [ordered]@{
+        'APPDATA'      = "$env:UserProfile\AppData\Roaming"
+        'HOMEDRIVE'    = "$env:SystemDrive"
+        'HOMEPATH'     = "\windows\system32\config\systemprofile"
+        'LOCALAPPDATA' = "$env:UserProfile\AppData\Local"
+    }
+}
 function Test-WinpeRegistryEnvironment {
     [CmdletBinding()]
     param (
@@ -340,56 +766,29 @@ function Test-WinpeRegistryEnvironment {
     #=================================================
     # Requirements
     $registryPath = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment'
-    $requiredEnvironment = [ordered]@{
-        'APPDATA'       = "$env:UserProfile\AppData\Roaming"
-        'HOMEDRIVE'     = "$env:SystemDrive"
-        'HOMEPATH'      = "\windows\system32\config\systemprofile"
-        'LOCALAPPDATA'  = "$env:UserProfile\AppData\Local"
-        # 'USERPROFILE'   = "$env:UserProfile"
-    }
+    $requiredEnvironment = Get-WinpeRequiredEnvironment
     #=================================================
     # Test
-    $success = $true
+    $mismatch = @()
     foreach ($item in $requiredEnvironment.GetEnumerator()) {
-        $name = $item.Key
-        $value = $item.Value
-        $currentValue = (Get-ItemProperty -Path $registryPath -Name $name -ErrorAction SilentlyContinue).$name
-
-        if ($currentValue -ne $value) {
-            $success = $false
-            break
+        $currentValue = (Get-ItemProperty -Path $registryPath -Name $item.Key -ErrorAction SilentlyContinue).($item.Key)
+        if ($currentValue -ne $item.Value) {
+            $mismatch += "$($item.Key) = $($item.Value)"
         }
     }
+    $success = ($mismatch.Count -eq 0)
     #=================================================
     # Results
-    if (-not $Interactive) {
-        if ($success -eq $true) {
-            return $true
+    if ($Interactive) {
+        $names = @($requiredEnvironment.Keys) -join ', '
+        if ($success) {
+            Write-WinpeResult Pass 'Environment (registry)' $names
         }
         else {
-            return $false
+            Write-WinpeResult Fail 'Environment (registry)' "$($mismatch.Count) of $($requiredEnvironment.Count) not set, expected:" -Hint $mismatch
         }
     }
-    #=================================================
-    # Interactive Success
-    if ($success -eq $true) {
-        Write-Host -ForegroundColor Green "[✓] Environment Variables exist in the Registry"
-        return $true
-    }
-    #=================================================
-    # Interactive Failure
-    Write-Host -ForegroundColor Gray "[✗] Environment Variables do NOT exist in the Registry"
-    foreach ($item in $requiredEnvironment.GetEnumerator()) {
-        $name = $item.Key
-        $value = $item.Value
-
-        $currentValue = (Get-ItemProperty -Path $registryPath -Name $name -ErrorAction SilentlyContinue).$name
-
-        if ($currentValue -ne $value) {
-            Write-Host -ForegroundColor DarkGray "$name = $value"
-        }
-    }
-    return $false
+    return $success
     #=================================================
 }
 function Repair-WinpeRegistryEnvironment {
@@ -401,24 +800,19 @@ function Repair-WinpeRegistryEnvironment {
     #=================================================
     # Requirements
     $registryPath = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment'
-    $requiredEnvironment = [ordered]@{
-        'APPDATA'       = "$env:UserProfile\AppData\Roaming"
-        'HOMEDRIVE'     = "$env:SystemDrive"
-        'HOMEPATH'      = "\windows\system32\config\systemprofile"
-        'LOCALAPPDATA'  = "$env:UserProfile\AppData\Local"
-        # 'USERPROFILE'   = "$env:UserProfile"
-    }
+    $requiredEnvironment = Get-WinpeRequiredEnvironment
     #=================================================
     # Test
     $results = Test-WinpeRegistryEnvironment
     #=================================================
     # Success
     if ($results -eq $true) {
+        if ($Interactive) { $null = Test-WinpeRegistryEnvironment -Interactive }
         return
     }
     #=================================================
     # Repair
-    Write-Host -ForegroundColor DarkGray "[→] $($MyInvocation.MyCommand.Name)"
+    if ($Interactive) { Write-WinpeResult Repair 'Environment (registry)' 'Writing variables to HKLM Session Manager' }
     foreach ($item in $requiredEnvironment.GetEnumerator()) {
         $name = $item.Key
         $value = $item.Value
@@ -426,12 +820,10 @@ function Repair-WinpeRegistryEnvironment {
 
         if ($currentValue -ne $value) {
             try {
-                # Write-Host -ForegroundColor DarkGray "$name = $value"
                 Set-ItemProperty -Path $registryPath -Name $name -Value $value -Force -ErrorAction Stop
             }
             catch {
-                Write-Host -ForegroundColor Red "[✗] $($MyInvocation.MyCommand.Name)"
-                Write-Host -ForegroundColor Red $_
+                Write-WinpeError -Name $MyInvocation.MyCommand.Name -ErrorRecord $_
                 throw
             }
         }
@@ -457,64 +849,29 @@ function Test-WinpeSessionEnvironment {
     )
     #=================================================
     # Requirements
-    $requiredEnvironment = [ordered]@{
-        'APPDATA'       = "$env:UserProfile\AppData\Roaming"
-        'HOMEDRIVE'     = "$env:SystemDrive"
-        'HOMEPATH'      = "\windows\system32\config\systemprofile"
-        'LOCALAPPDATA'  = "$env:UserProfile\AppData\Local"
-    }
+    $requiredEnvironment = Get-WinpeRequiredEnvironment
     #=================================================
     # Test
-    $success = $true
+    $mismatch = @()
     foreach ($item in $requiredEnvironment.GetEnumerator()) {
-        $name = $item.Key
-        $value = $item.Value
-
-        try {
-            $currentValue = Get-Item "env:$name" -ErrorAction Stop | Select-Object -ExpandProperty Value
-        }
-        catch {
-            $currentValue = $null
-        }
-
-        if ($currentValue -ne $value) {
-            $success = $false
-            break
+        $currentValue = [System.Environment]::GetEnvironmentVariable($item.Key, 'Process')
+        if ($currentValue -ne $item.Value) {
+            $mismatch += "$($item.Key) = $($item.Value)"
         }
     }
+    $success = ($mismatch.Count -eq 0)
     #=================================================
     # Results
-    if (-not $Interactive) {
-        if ($success -eq $true) {
-            return $true
+    if ($Interactive) {
+        $names = @($requiredEnvironment.Keys) -join ', '
+        if ($success) {
+            Write-WinpeResult Pass 'Environment (session)' $names
         }
         else {
-            return $false
+            Write-WinpeResult Fail 'Environment (session)' "$($mismatch.Count) of $($requiredEnvironment.Count) not set, expected:" -Hint $mismatch
         }
     }
-    #=================================================
-    # Interactive Success
-    if ($success -eq $true) {
-        Write-Host -ForegroundColor Green "[✓] Environment Variables exist in the current PowerShell Session"
-        return $true
-    }
-    #=================================================
-    # Interactive Failure
-    Write-Host -ForegroundColor Gray "[✗] Environment Variables do NOT exist in the current PowerShell Session"
-    foreach ($item in $requiredEnvironment.GetEnumerator()) {
-        $name = $item.Key
-        $value = $item.Value
-        try {
-            $currentValue = Get-Item "env:$name" -ErrorAction Stop | Select-Object -ExpandProperty Value
-        }
-        catch {
-            $currentValue = $null
-        }
-        if ($currentValue -ne $value) {
-            Write-Host -ForegroundColor DarkGray "$name = $value"
-        }
-    }
-    return $false
+    return $success
     #=================================================
 }
 function Repair-WinpeSessionEnvironment {
@@ -525,42 +882,29 @@ function Repair-WinpeSessionEnvironment {
     )
     #=================================================
     # Requirements
-    $requiredEnvironment = [ordered]@{
-        'APPDATA'       = "$env:UserProfile\AppData\Roaming"
-        'HOMEDRIVE'     = "$env:SystemDrive"
-        'HOMEPATH'      = "\windows\system32\config\systemprofile"
-        'LOCALAPPDATA'  = "$env:UserProfile\AppData\Local"
-    }
+    $requiredEnvironment = Get-WinpeRequiredEnvironment
     #=================================================
     # Test
     $results = Test-WinpeSessionEnvironment
     #=================================================
     # Success
     if ($results -eq $true) {
+        if ($Interactive) { $null = Test-WinpeSessionEnvironment -Interactive }
         return
     }
     #=================================================
     # Repair
-    Write-Host -ForegroundColor DarkGray "[→] $($MyInvocation.MyCommand.Name)"
+    if ($Interactive) { Write-WinpeResult Repair 'Environment (session)' 'Setting variables in this session' }
     foreach ($item in $requiredEnvironment.GetEnumerator()) {
         $name = $item.Key
         $value = $item.Value
-
-        try {
-            $currentValue = Get-Item "env:$name" -ErrorAction Stop | Select-Object -ExpandProperty Value
-        }
-        catch {
-            $currentValue = $null
-        }
-
+        $currentValue = [System.Environment]::GetEnvironmentVariable($name, 'Process')
         if ($currentValue -ne $value) {
             try {
-                # Write-Host -ForegroundColor DarkGray "$name = $value"
                 Set-Item -Path "env:$name" -Value $value -ErrorAction Stop
             }
             catch {
-                Write-Host -ForegroundColor Red "[✗] $($MyInvocation.MyCommand.Name)"
-                Write-Host -ForegroundColor Red $_
+                Write-WinpeError -Name $MyInvocation.MyCommand.Name -ErrorRecord $_
                 throw
             }
         }
@@ -586,43 +930,29 @@ function Test-WinpePowerShellProfilePaths {
     )
     #=================================================
     # Requirements
-    $profileDir = $PSHome
-    $profilePath = Join-Path -Path $PSHome -ChildPath 'profile.ps1'
+    $expectedAllHosts = "$Home\Documents\WindowsPowerShell\profile.ps1"
+    $expectedCurrentHost = "$Home\Documents\WindowsPowerShell\Microsoft.PowerShell_profile.ps1"
     #=================================================
     # Test
-    $success = $true
-    if ($PROFILE.CurrentUserAllHosts -ne "$Home\Documents\WindowsPowerShell\profile.ps1") {
-        $success = $false
+    $mismatch = @()
+    if ($PROFILE.CurrentUserAllHosts -ne $expectedAllHosts) {
+        $mismatch += "CurrentUserAllHosts = [$($PROFILE.CurrentUserAllHosts)]"
     }
-    if ($PROFILE.CurrentUserCurrentHost -ne "$Home\Documents\WindowsPowerShell\Microsoft.PowerShell_profile.ps1") {
-        $success = $false
+    if ($PROFILE.CurrentUserCurrentHost -ne $expectedCurrentHost) {
+        $mismatch += "CurrentUserCurrentHost = [$($PROFILE.CurrentUserCurrentHost)]"
     }
+    $success = ($mismatch.Count -eq 0)
     #=================================================
     # Results
-    if (-not $Interactive) {
-        if ($success -eq $true) {
-            return $true
+    if ($Interactive) {
+        if ($success) {
+            Write-WinpeResult Pass 'Profile paths (CurrentUser)' "$Home\Documents\WindowsPowerShell"
         }
         else {
-            return $false
+            Write-WinpeResult Fail 'Profile paths (CurrentUser)' 'not configured' -Hint $mismatch
         }
     }
-    #=================================================
-    # Interactive Success
-    if ($success -eq $true) {
-        Write-Host -ForegroundColor Green "[✓] PowerShell Profile CurrentUser Paths are properly configured"
-        return $true
-    }
-    #=================================================
-    # Interactive Failure
-    Write-Host -ForegroundColor Gray "[✗] PowerShell Profile CurrentUser Paths are NOT properly configured"
-    if ($PROFILE.CurrentUserAllHosts -ne "$Home\Documents\WindowsPowerShell\profile.ps1") {
-        Write-Host -ForegroundColor DarkGray "CurrentUserAllHosts: [$($PROFILE.CurrentUserAllHosts)]"
-    }
-    if ($PROFILE.CurrentUserCurrentHost -ne "$Home\Documents\WindowsPowerShell\Microsoft.PowerShell_profile.ps1") {
-        Write-Host -ForegroundColor DarkGray "CurrentUserCurrentHost: [$($PROFILE.CurrentUserCurrentHost)]"
-    }
-    return $false
+    return $success
     #=================================================
 }
 
@@ -638,18 +968,17 @@ function Repair-WinpePowerShellProfilePaths {
     #=================================================
     # Success
     if ($results -eq $true) {
+        if ($Interactive) { $null = Test-WinpePowerShellProfilePaths -Interactive }
         return
     }
     #=================================================
     # Repair
-    Write-Host -ForegroundColor DarkGray "[→] $($MyInvocation.MyCommand.Name)"
+    if ($Interactive) { Write-WinpeResult Repair 'Profile paths (CurrentUser)' "Pointing `$PROFILE at $Home\Documents" }
     if ($PROFILE.CurrentUserAllHosts -ne "$Home\Documents\WindowsPowerShell\profile.ps1") {
         $PROFILE.CurrentUserAllHosts = "$Home\Documents\WindowsPowerShell\profile.ps1"
-        # Write-Host -ForegroundColor DarkGray "CurrentUserAllHosts: [$($PROFILE.CurrentUserAllHosts)]"
     }
     if ($PROFILE.CurrentUserCurrentHost -ne "$Home\Documents\WindowsPowerShell\Microsoft.PowerShell_profile.ps1") {
         $PROFILE.CurrentUserCurrentHost = "$Home\Documents\WindowsPowerShell\Microsoft.PowerShell_profile.ps1"
-        # Write-Host -ForegroundColor DarkGray "CurrentUserCurrentHost: [$($PROFILE.CurrentUserCurrentHost)]"
     }
     #=================================================
     # Test Again
@@ -672,40 +1001,31 @@ function Test-WinpePowerShellProfile {
     )
     #=================================================
     # Requirements
-    $profileDir = $PSHome
     $profilePath = Join-Path -Path $PSHome -ChildPath 'profile.ps1'
     #=================================================
     # Test
-    $success = $true
-    if (-not (Test-Path -Path $profilePath)) {
-        $success = $false
-    }
-    else {
+    $success = $false
+    $reason = 'profile.ps1 does not exist'
+    if (Test-Path -Path $profilePath) {
         $existingContent = Get-Content -Path $profilePath -Raw -ErrorAction Stop
-        if (-not ($existingContent -match 'OSD PowerShell Profile')) {
-            $success = $false
+        if ($existingContent -match 'OSD PowerShell Profile') {
+            $success = $true
+        }
+        else {
+            $reason = 'profile.ps1 exists without the OSD profile block'
         }
     }
     #=================================================
     # Results
-    if (-not $Interactive) {
-        if ($success -eq $true) {
-            return $true
+    if ($Interactive) {
+        if ($success) {
+            Write-WinpeResult Pass 'Profile (AllUsersAllHosts)' $profilePath
         }
         else {
-            return $false
+            Write-WinpeResult Fail 'Profile (AllUsersAllHosts)' 'not configured' -Hint "$reason [$profilePath]"
         }
     }
-    #=================================================
-    # Interactive Success
-    if ($success -eq $true) {
-        Write-Host -ForegroundColor Green "[✓] PowerShell Profile AllUsersAllHosts is properly configured"
-        return $true
-    }
-    #=================================================
-    # Interactive Failure
-    Write-Host -ForegroundColor Gray "[✗] PowerShell Profile AllUsersAllHosts is NOT configured"
-    return $false
+    return $success
     #=================================================
 }
 
@@ -721,6 +1041,7 @@ function Repair-WinpePowerShellProfile {
     #=================================================
     # Success
     if ($results -eq $true) {
+        if ($Interactive) { $null = Test-WinpePowerShellProfile -Interactive }
         return
     }
     #=================================================
@@ -738,21 +1059,35 @@ $registryPath | ForEach-Object {
     }
 }
 '@
-    Write-Host -ForegroundColor DarkGray "[→] $($MyInvocation.MyCommand.Name)"
+    if ($Interactive) { Write-WinpeResult Repair 'Profile (AllUsersAllHosts)' 'Writing OSD profile block' }
     $profileDir = $PSHome
     $profilePath = Join-Path -Path $PSHome -ChildPath 'profile.ps1'
 
-    if (Test-Path -Path $profilePath) {
-        $existingContent = Get-Content -Path $profilePath -Raw -ErrorAction Stop
-        if (-not ($existingContent -match 'OSD PowerShell Profile')) {
-            Add-Content -Path $profilePath -Value ("`r`n" + $winpePowerShellProfile) -Encoding Unicode -ErrorAction Stop
+    try {
+        if (Test-Path -Path $profilePath) {
+            # Rewrite the whole file with one encoding. Appending UTF-16 text to an ANSI or
+            # UTF-8 profile.ps1 left the marker unreadable, so the test failed after every repair.
+            # Removing NUL characters recovers a block that was appended that way before.
+            $existingContent = [string](Get-Content -Path $profilePath -Raw -ErrorAction Stop)
+            $existingContent = $existingContent -replace "`0", ''
+            if ($existingContent -match 'OSD PowerShell Profile') {
+                $newContent = $existingContent
+            }
+            else {
+                $newContent = $existingContent.TrimEnd() + "`r`n`r`n" + $winpePowerShellProfile
+            }
+            Set-Content -Path $profilePath -Value $newContent.Trim() -Force -Encoding Unicode -ErrorAction Stop
+        }
+        else {
+            if (-not (Test-Path $profileDir)) {
+                $null = New-Item -Path $profileDir -ItemType Directory -Force -ErrorAction SilentlyContinue -WarningAction SilentlyContinue
+            }
+            $winpePowerShellProfile | Set-Content -Path $profilePath -Force -Encoding Unicode -ErrorAction Stop
         }
     }
-    else {
-        if (-not (Test-Path $profileDir)) {
-            $null = New-Item -Path $profileDir -ItemType Directory -Force -ErrorAction SilentlyContinue -WarningAction SilentlyContinue
-        }
-        $winpePowerShellProfile | Set-Content -Path $profilePath -Force -Encoding Unicode
+    catch {
+        Write-WinpeError -Name $MyInvocation.MyCommand.Name -ErrorRecord $_
+        throw
     }
     #=================================================
     # Test Again
@@ -778,29 +1113,18 @@ function Test-WinpeRealTimeClockUTC {
     $realTimeIsUniversal = Get-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\TimeZoneInformation' -Name 'RealTimeIsUniversal' -ErrorAction SilentlyContinue
     #=================================================
     # Test
-    $success = $false
-    if ($realTimeIsUniversal -and ($realTimeIsUniversal.RealTimeIsUniversal -eq 1)) {
-        $success = $true
-    }
+    $success = [bool]($realTimeIsUniversal -and ($realTimeIsUniversal.RealTimeIsUniversal -eq 1))
     #=================================================
     # Results
-    if (-not $Interactive) {
-        if ($success -eq $true) {
-            return $true
+    if ($Interactive) {
+        if ($success) {
+            Write-WinpeResult Pass 'Real-time clock' 'UTC (RealTimeIsUniversal = 1)'
         }
         else {
-            return $false
+            Write-WinpeResult Fail 'Real-time clock' 'local time (expected UTC)'
         }
     }
-    #=================================================
-    # Interactive Success
-    if ($success -eq $true) {
-        Write-Host -ForegroundColor Green "[✓] RealTime Clock is set to UTC"
-        return
-    }
-    #=================================================
-    # Interactive Failure
-    Write-Host -ForegroundColor Gray "[✗] RealTime Clock is NOT set to UTC"
+    return $success
     #=================================================
 }
 
@@ -816,17 +1140,17 @@ function Repair-WinpeRealTimeClockUTC {
     #=================================================
     # Success
     if ($results -eq $true) {
+        if ($Interactive) { $null = Test-WinpeRealTimeClockUTC -Interactive }
         return
     }
     #=================================================
     # Repair
-    Write-Host -ForegroundColor DarkGray "[→] $($MyInvocation.MyCommand.Name)"
+    if ($Interactive) { Write-WinpeResult Repair 'Real-time clock' 'Setting RealTimeIsUniversal = 1' }
     try {
         Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\TimeZoneInformation' -Name 'RealTimeIsUniversal' -Value 1 -Type DWord -ErrorAction Stop
     }
     catch {
-        Write-Host -ForegroundColor Red "[✗] $($MyInvocation.MyCommand.Name)"
-        Write-Host -ForegroundColor Red $_
+        Write-WinpeError -Name $MyInvocation.MyCommand.Name -ErrorRecord $_
         throw
     }
     #=================================================
@@ -854,34 +1178,22 @@ function Test-WinpeTimeService {
         $w32timeService = Get-Service -Name w32time -ErrorAction Stop
     }
     catch {
-        Write-Host -ForegroundColor Red "[✗] $($MyInvocation.MyCommand.Name)"
-        Write-Host -ForegroundColor Red $_
+        Write-WinpeError -Name $MyInvocation.MyCommand.Name -ErrorRecord $_
         throw
     }
+    $success = (($w32timeService.StartType -eq 'Automatic') -and ($w32timeService.Status -eq 'Running'))
     #=================================================
     # Results
-    if (-not $Interactive) {
-        if (($w32timeService.StartType -eq 'Automatic') -and ($w32timeService.Status -eq 'Running')) {
-            return $true
+    if ($Interactive) {
+        $state = "$($w32timeService.Status) $($script:WinpeDot) $($w32timeService.StartType)"
+        if ($success) {
+            Write-WinpeResult Pass 'Time service (w32time)' $state
         }
         else {
-            return $false
+            Write-WinpeResult Fail 'Time service (w32time)' "$state (expected Running $($script:WinpeDot) Automatic)"
         }
     }
-    #=================================================
-    # Interactive Success
-    if (($w32timeService.StartType -eq 'Automatic') -and ($w32timeService.Status -eq 'Running')) {
-        Write-Host -ForegroundColor Green "[✓] Time Service [w32time] is set to Automatic and is Running"
-        return $true
-    }
-    if ($w32timeService.Status -ne 'Running') {
-        Write-Host -ForegroundColor Gray "[✗] Time Service [w32time] is NOT Running"
-        return $false
-    }
-    if ($w32timeService.StartType -ne 'Automatic') {
-        Write-Host -ForegroundColor Gray "[✗] Time Service [w32time] StartType is NOT set to Automatic"
-        return $false
-    }
+    return $success
     #=================================================
 }
 function Repair-WinpeTimeService {
@@ -896,53 +1208,45 @@ function Repair-WinpeTimeService {
     #=================================================
     # Success
     if ($results -eq $true) {
+        if ($Interactive) { $null = Test-WinpeTimeService -Interactive }
         return
     }
     #=================================================
     # Repair
-    Write-Host -ForegroundColor DarkGray "[→] $($MyInvocation.MyCommand.Name)"
     try {
         $w32timeService = Get-Service -Name w32time -ErrorAction Stop
     }
     catch {
-        Write-Host -ForegroundColor Red "[✗] $($MyInvocation.MyCommand.Name)"
-        Write-Host -ForegroundColor Red $_
+        Write-WinpeError -Name $MyInvocation.MyCommand.Name -ErrorRecord $_
         throw
+    }
+    if ($Interactive) {
+        if ($w32timeService.Status -eq 'Running') { $action = 'Setting Automatic and restarting' }
+        else { $action = 'Setting Automatic and starting' }
+        Write-WinpeResult Repair 'Time service (w32time)' $action
     }
 
     if ($w32timeService.StartType -ne 'Automatic') {
         try {
             Set-Service -Name w32time -StartupType Automatic -ErrorAction Stop
-            # Write-Host -ForegroundColor DarkGray "Time Service [w32time] StartType is set to Automatic"
         }
         catch {
-            Write-Host -ForegroundColor Red "[✗] $($MyInvocation.MyCommand.Name)"
-            Write-Host -ForegroundColor Red $_
+            Write-WinpeError -Name $MyInvocation.MyCommand.Name -ErrorRecord $_
             throw
         }
     }
 
-    if ($w32timeService.Status -eq 'Running') {
-        # Write-Host -ForegroundColor DarkGray "Time Service [w32time] is being restarted"
-        try {
+    try {
+        if ($w32timeService.Status -eq 'Running') {
             Restart-Service -Name w32time -ErrorAction Stop
         }
-        catch {
-            Write-Host -ForegroundColor Red "[✗] $($MyInvocation.MyCommand.Name)"
-            Write-Host -ForegroundColor Red $_
-            throw
-        }
-    }
-    else {
-        # Write-Host -ForegroundColor DarkGray "Time Service [w32time] is being started"
-        try {
+        else {
             Start-Service -Name w32time -ErrorAction Stop
         }
-        catch {
-            Write-Host -ForegroundColor Red "[✗] $($MyInvocation.MyCommand.Name)"
-            Write-Host -ForegroundColor Red $_
-            throw
-        }
+    }
+    catch {
+        Write-WinpeError -Name $MyInvocation.MyCommand.Name -ErrorRecord $_
+        throw
     }
     #=================================================
     # Test Again
@@ -966,17 +1270,19 @@ function Test-WinpeFileCurlExe {
     #=================================================
     # Test
     $curlPath = "$env:SystemRoot\System32\curl.exe"
-    if (Test-Path $curlPath) {
-        if ($Interactive) {
-            $curl = Get-Item -Path $curlPath
-            Write-Host -ForegroundColor Green "[✓] Curl.exe [$($curl.VersionInfo.FileVersion)]"
-        }
-        return $true
-    }
+    $success = Test-Path $curlPath
+    #=================================================
+    # Results
     if ($Interactive) {
-        Write-Host -ForegroundColor Gray "[✗] Curl is NOT installed at $curlPath"
+        if ($success) {
+            $curl = Get-Item -Path $curlPath
+            Write-WinpeResult Pass 'curl.exe' "$($curl.VersionInfo.FileVersion)"
+        }
+        else {
+            Write-WinpeResult Fail 'curl.exe' 'not installed' -Hint $curlPath
+        }
     }
-    return $false
+    return $success
     #=================================================
 }
 
@@ -992,32 +1298,30 @@ function Repair-WinpeFileCurlExe {
     #=================================================
     # Success
     if ($results -eq $true) {
+        if ($Interactive) { $null = Test-WinpeFileCurlExe -Interactive }
         return
     }
     #=================================================
     # Repair
-    Write-Host -ForegroundColor DarkGray "[→] $($MyInvocation.MyCommand.Name)"
+    if ($Interactive) { Write-WinpeResult Repair 'curl.exe' 'Downloading from curl.se' }
     $curlPath = "$env:SystemRoot\System32\curl.exe"
+    $tempZip = "$env:TEMP\curl.zip"
+    $tempDir = "$env:TEMP\curl"
     try {
-        $tempZip = "$env:TEMP\curl.zip"
-        $tempDir = "$env:TEMP\curl"
-        
         # Download
         $url = 'https://curl.se/windows/latest.cgi?p=win64-mingw.zip'
-        # Write-Host -ForegroundColor DarkGray "$url"
         Invoke-WinpeDownload -Uri $url -Destination $tempZip
-        
+
         # Extract
         $null = New-Item -Path $tempDir -ItemType Directory -Force
         Expand-Archive -Path $tempZip -DestinationPath $tempDir -Force -ErrorAction Stop
-        
+
         # Install
-        Get-ChildItem $tempDir -Include 'curl.exe' -Recurse -ErrorAction Stop | 
+        Get-ChildItem $tempDir -Include 'curl.exe' -Recurse -ErrorAction Stop |
             ForEach-Object { Copy-Item -Path $_ -Destination $curlPath -Force -ErrorAction Stop }
     }
     catch {
-        Write-Host -ForegroundColor Red "[✗] $($MyInvocation.MyCommand.Name)"
-        Write-Host -ForegroundColor Red $_
+        Write-WinpeError -Name $MyInvocation.MyCommand.Name -ErrorRecord $_
         throw
     }
     finally {
@@ -1038,6 +1342,39 @@ function Repair-WinpeFileCurlExe {
 #endregion
 
 #region WinpePackageManagement
+function Install-WinpeGalleryPackage {
+    # Downloads a module .nupkg from the PowerShell Gallery and installs it under Program Files
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory = $true)]
+        [string]
+        $Name,
+
+        [Parameter(Mandatory = $true)]
+        [string]
+        $Version
+    )
+    $tempZip = "$env:TEMP\$($Name.ToLower()).$Version.zip"
+    $tempDir = "$env:TEMP\$Version"
+    $moduleDir = "$env:ProgramFiles\WindowsPowerShell\Modules\$Name"
+    try {
+        $url = "https://www.powershellgallery.com/api/v2/package/$Name/$Version"
+        Invoke-WinpeDownload -Uri $url -Destination $tempZip -AllowCurlFallback
+
+        $null = New-Item -Path $tempDir -ItemType Directory -Force
+        Expand-Archive -Path $tempZip -DestinationPath $tempDir -Force -ErrorAction Stop
+
+        $null = New-Item -Path $moduleDir -ItemType Directory -Force -ErrorAction SilentlyContinue
+        Move-Item -Path $tempDir -Destination "$moduleDir\$Version" -Force -ErrorAction Stop
+
+        Import-Module $Name -Force -Scope Global -ErrorAction Stop
+    }
+    finally {
+        if (Test-Path $tempZip) { Remove-Item $tempZip -Force -ErrorAction SilentlyContinue }
+        if (Test-Path $tempDir) { Remove-Item $tempDir -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+}
+
 function Test-WinpePackageManagement {
     [CmdletBinding()]
     param (
@@ -1047,33 +1384,19 @@ function Test-WinpePackageManagement {
     #=================================================
     # Test
     $installedModule = Get-Module -Name PackageManagement -ListAvailable
-    if ($installedModule) {
-        $success = $true
-    }
-    else {
-        $success = $false
-    }
+    $success = [bool]$installedModule
     #=================================================
     # Results
-    if (-not $Interactive) {
-        if ($success -eq $true) {
-            return $true
+    if ($Interactive) {
+        if ($success) {
+            $latestVersion = ($installedModule | Sort-Object Version -Descending | Select-Object -First 1).Version
+            Write-WinpeResult Pass 'PackageManagement module' "installed [$latestVersion]"
         }
         else {
-            return $false
+            Write-WinpeResult Fail 'PackageManagement module' 'not installed'
         }
     }
-    #=================================================
-    # Interactive Success
-    if ($success -eq $true) {
-        $latestVersion = ($installedModule | Sort-Object Version -Descending | Select-Object -First 1).Version
-        Write-Host -ForegroundColor Green "[✓] PackageManagement PowerShell Module [$latestVersion]"
-        return $true
-    }
-    #=================================================
-    # Interactive Failure
-    Write-Host -ForegroundColor Gray "[✗] PackageManagement PowerShell Module is NOT installed"
-    return $false
+    return $success
     #=================================================
 }
 
@@ -1089,37 +1412,18 @@ function Repair-WinpePackageManagement {
     #=================================================
     # Success
     if ($results -eq $true) {
+        if ($Interactive) { $null = Test-WinpePackageManagement -Interactive }
         return
     }
     #=================================================
     # Repair
-    Write-Host -ForegroundColor DarkGray "[→] $($MyInvocation.MyCommand.Name)"
+    if ($Interactive) { Write-WinpeResult Repair 'PackageManagement module' 'Installing 1.4.8.1 from PowerShell Gallery' }
     try {
-        $tempZip = "$env:TEMP\packagemanagement.1.4.8.1.zip"
-        $tempDir = "$env:TEMP\1.4.8.1"
-        $moduleDir = "$env:ProgramFiles\WindowsPowerShell\Modules\PackageManagement"
-
-        $url = 'https://www.powershellgallery.com/api/v2/package/PackageManagement/1.4.8.1'
-        # Write-Host -ForegroundColor DarkGray $url
-
-        Invoke-WinpeDownload -Uri $url -Destination $tempZip -AllowCurlFallback
-
-        $null = New-Item -Path $tempDir -ItemType Directory -Force
-        Expand-Archive -Path $tempZip -DestinationPath $tempDir -Force -ErrorAction Stop
-
-        $null = New-Item -Path $moduleDir -ItemType Directory -Force -ErrorAction SilentlyContinue
-        Move-Item -Path $tempDir -Destination "$moduleDir\1.4.8.1" -Force -ErrorAction Stop
-
-        Import-Module PackageManagement -Force -Scope Global -ErrorAction Stop
+        Install-WinpeGalleryPackage -Name 'PackageManagement' -Version '1.4.8.1'
     }
     catch {
-        Write-Host -ForegroundColor Red "[✗] $($MyInvocation.MyCommand.Name)"
-        Write-Host -ForegroundColor Red $_
+        Write-WinpeError -Name $MyInvocation.MyCommand.Name -ErrorRecord $_
         throw
-    }
-    finally {
-        if (Test-Path $tempZip) { Remove-Item $tempZip -Force -ErrorAction SilentlyContinue }
-        if (Test-Path $tempDir) { Remove-Item $tempDir -Recurse -Force -ErrorAction SilentlyContinue }
     }
     #=================================================
     # Test Again
@@ -1142,57 +1446,39 @@ function Test-WinpeNuGetPackageProvider {
     )
     #=================================================
     # Test
-    if ($Interactive) {
-        # Test PackageManagement Module
-        if (-not (Get-Module -Name PackageManagement -ListAvailable)) {
-            Write-Host -ForegroundColor Gray "[✗] NuGet Package Provider is NOT installed"
-            return $false
-        }
-        # Test Get-PackageProvider cmdlet
-        if (-not (Get-Command -Name Get-PackageProvider -ErrorAction SilentlyContinue)) {
-            Write-Host -ForegroundColor Gray "[✗] NuGet Package Provider is NOT installed"
-            return $false
-        }
-        # Test Execution Policy
-        $executionPolicy = Get-ExecutionPolicy -ErrorAction SilentlyContinue
-        if ($executionPolicy -ne 'Bypass' -and $executionPolicy -ne 'Unrestricted') {
-            Write-Host -ForegroundColor Gray "[✗] NuGet Package Provider is NOT installed"
-            return $false
-        }
-        # Test if NuGet Package Provider is already installed
-        $provider = Get-PackageProvider -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq 'NuGet' }
-        if ($provider) {
-            Write-Host -ForegroundColor Green "[✓] NuGet Package Provider [$($provider.Version)]"
-            return $true
-        }
-        else {
-            Write-Host -ForegroundColor Gray "[✗] NuGet Package Provider is NOT installed"
-            return $false
-        }
+    $success = $false
+    $reason = $null
+    $provider = $null
+    $executionPolicy = Get-ExecutionPolicy -ErrorAction SilentlyContinue
+    if (-not (Get-Module -Name PackageManagement -ListAvailable)) {
+        $reason = 'not installed (requires PackageManagement)'
+    }
+    elseif (-not (Get-Command -Name Get-PackageProvider -ErrorAction SilentlyContinue)) {
+        $reason = 'not installed (Get-PackageProvider is unavailable)'
+    }
+    elseif ($executionPolicy -ne 'Bypass' -and $executionPolicy -ne 'Unrestricted') {
+        $reason = "not installed (requires execution policy Bypass, current $executionPolicy)"
     }
     else {
-        # Test PackageManagement Module
-        if (-not (Get-Module -Name PackageManagement -ListAvailable)) {
-            return $false
-        }
-        # Test Get-PackageProvider cmdlet
-        if (-not (Get-Command -Name Get-PackageProvider -ErrorAction SilentlyContinue)) {
-            return $false
-        }
-        # Test Execution Policy
-        $executionPolicy = Get-ExecutionPolicy -ErrorAction SilentlyContinue
-        if ($executionPolicy -ne 'Bypass' -and $executionPolicy -ne 'Unrestricted') {
-            return $false
-        }
-        # Test if NuGet Package Provider is already installed
         $provider = Get-PackageProvider -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq 'NuGet' }
         if ($provider) {
-            return $true
+            $success = $true
         }
         else {
-            return $false
+            $reason = 'not installed'
         }
     }
+    #=================================================
+    # Results
+    if ($Interactive) {
+        if ($success) {
+            Write-WinpeResult Pass 'NuGet package provider' "installed [$($provider.Version)]"
+        }
+        else {
+            Write-WinpeResult Fail 'NuGet package provider' $reason
+        }
+    }
+    return $success
     #=================================================
 }
 
@@ -1208,16 +1494,17 @@ function Repair-WinpeNugetPackageProvider {
     #=================================================
     # Success
     if ($results -eq $true) {
+        if ($Interactive) { $null = Test-WinpeNuGetPackageProvider -Interactive }
         return
     }
     #=================================================
     # Repair
+    if ($Interactive) { Write-WinpeResult Repair 'NuGet package provider' 'Install-PackageProvider -Name NuGet' }
     try {
         Install-PackageProvider -Name NuGet -Force -Scope AllUsers -ErrorAction Stop | Out-Null
     }
     catch {
-        Write-Host -ForegroundColor Red "[✗] $($MyInvocation.MyCommand.Name)"
-        Write-Host -ForegroundColor Red $_
+        Write-WinpeError -Name $MyInvocation.MyCommand.Name -ErrorRecord $_
         throw
     }
     #=================================================
@@ -1233,6 +1520,11 @@ function Repair-WinpeNugetPackageProvider {
 #endregion
 
 #region WinpeFileNugetExe
+function Get-WinpeNugetExePath {
+    # $env:LOCALAPPDATA may not be set in WinPE, so should not use env:LOCALAPPDATA
+    $nugetPath = Join-Path -Path "$env:UserProfile\AppData\Local" -ChildPath 'Microsoft\Windows\PowerShell\PowerShellGet\'
+    Join-Path -Path $nugetPath -ChildPath 'NuGet.exe'
+}
 function Test-WinpeFileNugetExe {
     [CmdletBinding()]
     param (
@@ -1241,40 +1533,22 @@ function Test-WinpeFileNugetExe {
     )
     #=================================================
     # Requirements
-    $nugetFileName = 'NuGet.exe'
-    # $env:LOCALAPPDATA may not be set in WinPE, so should not use env:LOCALAPPDATA
-    # $nugetPath = Join-Path -Path $env:LOCALAPPDATA -ChildPath 'Microsoft\Windows\PowerShell\PowerShellGet\'
-    $nugetPath = Join-Path -Path "$env:UserProfile\AppData\Local" -ChildPath 'Microsoft\Windows\PowerShell\PowerShellGet\'
-    $nugetExeFilePath = Join-Path -Path $nugetPath -ChildPath $nugetFileName
+    $nugetExeFilePath = Get-WinpeNugetExePath
     #=================================================
     # Test
-    if (Test-Path $nugetExeFilePath) {
-        $success = $true
-    }
-    else {
-        $success = $false
-    }
+    $success = Test-Path $nugetExeFilePath
     #=================================================
     # Results
-    if (-not $Interactive) {
-        if ($success -eq $true) {
-            return $true
+    if ($Interactive) {
+        if ($success) {
+            $nugetExe = Get-Item -Path $nugetExeFilePath
+            Write-WinpeResult Pass 'nuget.exe' "$($nugetExe.VersionInfo.FileVersion)"
         }
         else {
-            return $false
+            Write-WinpeResult Fail 'nuget.exe' 'not installed' -Hint $nugetExeFilePath
         }
     }
-    #=================================================
-    # Interactive Success
-    if ($success -eq $true) {
-        $nugetExe = Get-Item -Path $nugetExeFilePath
-        Write-Host -ForegroundColor Green "[✓] NuGet.exe [$($nugetExe.VersionInfo.FileVersion)]"
-        return $true
-    }
-    #=================================================
-    # Interactive Failure
-    Write-Host -ForegroundColor Gray "[✗] NuGet.exe is NOT installed"
-    return $false
+    return $success
     #=================================================
 }
 function Repair-WinpeFileNugetExe {
@@ -1289,25 +1563,28 @@ function Repair-WinpeFileNugetExe {
     #=================================================
     # Success
     if ($results -eq $true) {
+        if ($Interactive) { $null = Test-WinpeFileNugetExe -Interactive }
         return
     }
     #=================================================
     # Repair
-    Write-Host -ForegroundColor DarkGray "[→] $($MyInvocation.MyCommand.Name)"
+    if ($Interactive) { Write-WinpeResult Repair 'nuget.exe' 'Downloading from nuget.org' }
     $nugetExeSourceURL = 'https://nuget.org/nuget.exe'
-    $nugetFileName = 'NuGet.exe'
-    # $env:LOCALAPPDATA may not be set in WinPE, so should not use env:LOCALAPPDATA
-    # $nugetPath = Join-Path -Path $env:LOCALAPPDATA -ChildPath 'Microsoft\Windows\PowerShell\PowerShellGet\'
-    $nugetPath = Join-Path -Path "$env:UserProfile\AppData\Local" -ChildPath 'Microsoft\Windows\PowerShell\PowerShellGet\'
-    $nugetExeFilePath = Join-Path -Path $nugetPath -ChildPath $nugetFileName
+    $nugetExeFilePath = Get-WinpeNugetExePath
+    $nugetPath = Split-Path -Path $nugetExeFilePath -Parent
 
-    # Create directory if it does not exist
-    if (-not (Test-Path -Path $nugetPath)) {
-        $null = New-Item -Path $nugetPath -ItemType Directory -Force -ErrorAction SilentlyContinue -WarningAction SilentlyContinue
+    try {
+        # Create directory if it does not exist
+        if (-not (Test-Path -Path $nugetPath)) {
+            $null = New-Item -Path $nugetPath -ItemType Directory -Force -ErrorAction SilentlyContinue -WarningAction SilentlyContinue
+        }
+        # Download using curl when available, then BitsTransfer, then Invoke-WebRequest
+        Invoke-WinpeDownload -Uri $nugetExeSourceURL -Destination $nugetExeFilePath -AllowCurlFallback
     }
-    
-    # Download using curl when available, then BitsTransfer, then Invoke-WebRequest
-    Invoke-WinpeDownload -Uri $nugetExeSourceURL -Destination $nugetExeFilePath -AllowCurlFallback
+    catch {
+        Write-WinpeError -Name $MyInvocation.MyCommand.Name -ErrorRecord $_
+        throw
+    }
     #=================================================
     # Test Again
     if ($Interactive) {
@@ -1329,32 +1606,23 @@ function Test-WinpePackageManagementVersion {
     )
     #=================================================
     # Test
-    $success = $false
-    $installedModule = Get-Module -Name PackageManagement -ListAvailable | Where-Object { $_.Version -ge '1.4.8.1' }
-    if ($installedModule) {
-        $success = $true
-    }
+    $allModules = Get-Module -Name PackageManagement -ListAvailable | Sort-Object Version -Descending
+    $installedModule = $allModules | Where-Object { $_.Version -ge [version]'1.4.8.1' }
+    $success = [bool]$installedModule
     #=================================================
     # Results
-    if (-not $Interactive) {
-        if ($success -eq $true) {
-            return $true
+    if ($Interactive) {
+        if ($success) {
+            $latestVersion = ($installedModule | Select-Object -First 1).Version
+            Write-WinpeResult Pass 'PackageManagement 1.4.8.1+' "$latestVersion"
         }
         else {
-            return $false
+            $current = ($allModules | Select-Object -First 1).Version
+            if (-not $current) { $current = 'not installed' }
+            Write-WinpeResult Fail 'PackageManagement 1.4.8.1+' "$current (1.4.8.1 or later required)"
         }
     }
-    #=================================================
-    # Interactive Success
-    if ($success -eq $true) {
-        $latestVersion = ($installedModule | Sort-Object Version -Descending | Select-Object -First 1).Version
-        Write-Host -ForegroundColor Green "[✓] PackageManagement PowerShell Module is updated [$latestVersion]"
-        return $true
-    }
-    #=================================================
-    # Interactive Failure
-    Write-Host -ForegroundColor Gray "[✗] PackageManagement PowerShell Module is NOT updated to version 1.4.8.1 or later"
-    return $false
+    return $success
     #=================================================
 }
 function Update-WinpePackageManagementVersion {
@@ -1369,37 +1637,18 @@ function Update-WinpePackageManagementVersion {
     #=================================================
     # Success
     if ($results -eq $true) {
+        if ($Interactive) { $null = Test-WinpePackageManagementVersion -Interactive }
         return
     }
     #=================================================
     # Repair
-    Write-Host -ForegroundColor DarkGray "[→] $($MyInvocation.MyCommand.Name)"
+    if ($Interactive) { Write-WinpeResult Repair 'PackageManagement 1.4.8.1+' 'Installing 1.4.8.1 from PowerShell Gallery' }
     try {
-        $tempZip = "$env:TEMP\packagemanagement.1.4.8.1.zip"
-        $tempDir = "$env:TEMP\1.4.8.1"
-        $moduleDir = "$env:ProgramFiles\WindowsPowerShell\Modules\PackageManagement"
-
-        $url = 'https://www.powershellgallery.com/api/v2/package/PackageManagement/1.4.8.1'
-        # Write-Host -ForegroundColor DarkGray $url
-
-        Invoke-WinpeDownload -Uri $url -Destination $tempZip -AllowCurlFallback
-
-        $null = New-Item -Path $tempDir -ItemType Directory -Force
-        Expand-Archive -Path $tempZip -DestinationPath $tempDir -Force -ErrorAction Stop
-
-        $null = New-Item -Path $moduleDir -ItemType Directory -Force -ErrorAction SilentlyContinue
-        Move-Item -Path $tempDir -Destination "$moduleDir\1.4.8.1" -Force -ErrorAction Stop
-
-        Import-Module PackageManagement -Force -Scope Global -ErrorAction Stop
+        Install-WinpeGalleryPackage -Name 'PackageManagement' -Version '1.4.8.1'
     }
     catch {
-        Write-Host -ForegroundColor Red "[✗] $($MyInvocation.MyCommand.Name)"
-        Write-Host -ForegroundColor Red $_
+        Write-WinpeError -Name $MyInvocation.MyCommand.Name -ErrorRecord $_
         throw
-    }
-    finally {
-        if (Test-Path $tempZip) { Remove-Item $tempZip -Force -ErrorAction SilentlyContinue }
-        if (Test-Path $tempDir) { Remove-Item $tempDir -Recurse -Force -ErrorAction SilentlyContinue }
     }
     #=================================================
     # Test Again
@@ -1422,32 +1671,23 @@ function Test-WinpePowerShellGetVersion {
     )
     #=================================================
     # Test
-    $success = $false
-    $installedModule = Get-Module -Name PowerShellGet -ListAvailable | Where-Object { $_.Version -ge '2.2.5' }
-    if ($installedModule) {
-        $success = $true
-    }
+    $allModules = Get-Module -Name PowerShellGet -ListAvailable | Sort-Object Version -Descending
+    $installedModule = $allModules | Where-Object { $_.Version -ge [version]'2.2.5' }
+    $success = [bool]$installedModule
     #=================================================
     # Results
-    if (-not $Interactive) {
-        if ($success -eq $true) {
-            return $true
+    if ($Interactive) {
+        if ($success) {
+            $latestVersion = ($installedModule | Select-Object -First 1).Version
+            Write-WinpeResult Pass 'PowerShellGet 2.2.5+' "$latestVersion"
         }
         else {
-            return $false
+            $current = ($allModules | Select-Object -First 1).Version
+            if (-not $current) { $current = 'not installed' }
+            Write-WinpeResult Fail 'PowerShellGet 2.2.5+' "$current (2.2.5 or later required)"
         }
     }
-    #=================================================
-    # Interactive Success
-    if ($success -eq $true) {
-        $latestVersion = ($installedModule | Sort-Object Version -Descending | Select-Object -First 1).Version
-        Write-Host -ForegroundColor Green "[✓] PowerShellGet PowerShell Module is updated [$($latestVersion)]"
-        return $true
-    }
-    #=================================================
-    # Interactive Failure
-    Write-Host -ForegroundColor Gray "[✗] PowerShellGet PowerShell Module is NOT updated to version 2.2.5 or later"
-    return $false
+    return $success
     #=================================================
 }
 function Update-WinpePowerShellGetVersion {
@@ -1462,41 +1702,18 @@ function Update-WinpePowerShellGetVersion {
     #=================================================
     # Success
     if ($results -eq $true) {
+        if ($Interactive) { $null = Test-WinpePowerShellGetVersion -Interactive }
         return
     }
     #=================================================
     # Repair
+    if ($Interactive) { Write-WinpeResult Repair 'PowerShellGet 2.2.5+' 'Installing 2.2.5 from PowerShell Gallery' }
     try {
-        Write-Host -ForegroundColor DarkGray "[→] $($MyInvocation.MyCommand.Name)"
-        $tempZip = "$env:TEMP\powershellget.2.2.5.zip"
-        $tempDir = "$env:TEMP\2.2.5"
-        $moduleDir = "$env:ProgramFiles\WindowsPowerShell\Modules\PowerShellGet"
-        
-        # Download using curl when available, then BitsTransfer, then Invoke-WebRequest
-        $url = 'https://www.powershellgallery.com/api/v2/package/PowerShellGet/2.2.5'
-        # Write-Host -ForegroundColor DarkGray $url
-        Invoke-WinpeDownload -Uri $url -Destination $tempZip -AllowCurlFallback
-        
-        # Extract
-        $null = New-Item -Path $tempDir -ItemType Directory -Force
-        Expand-Archive -Path $tempZip -DestinationPath $tempDir -Force -ErrorAction Stop
-        
-        # Install
-        $null = New-Item -Path $moduleDir -ItemType Directory -Force -ErrorAction SilentlyContinue
-        Move-Item -Path $tempDir -Destination "$moduleDir\2.2.5" -Force -ErrorAction Stop
-        
-        # Import
-        Import-Module PowerShellGet -Force -Scope Global -ErrorAction Stop
+        Install-WinpeGalleryPackage -Name 'PowerShellGet' -Version '2.2.5'
     }
     catch {
-        Write-Host -ForegroundColor Red "[✗] $($MyInvocation.MyCommand.Name)"
-        Write-Host -ForegroundColor Red $_
+        Write-WinpeError -Name $MyInvocation.MyCommand.Name -ErrorRecord $_
         throw
-    }
-    finally {
-        # Cleanup
-        if (Test-Path $tempZip) { Remove-Item $tempZip -Force -ErrorAction SilentlyContinue }
-        if (Test-Path $tempDir) { Remove-Item $tempDir -Recurse -Force -ErrorAction SilentlyContinue }
     }
     #=================================================
     # Test Again
@@ -1518,35 +1735,37 @@ function Test-WinpePSGalleryTrust {
         $Interactive
     )
     #=================================================
-    # Test Execution Policy
+    # Test
+    $success = $false
+    $detail = $null
     $executionPolicy = Get-ExecutionPolicy -ErrorAction SilentlyContinue
     if ($executionPolicy -ne 'Bypass' -and $executionPolicy -ne 'Unrestricted') {
-        if ($Interactive) {
-            Write-Host -ForegroundColor Gray "[✗] PSGallery Repository Installation Policy is NOT Trusted [Execution Policy $executionPolicy]"
+        $detail = "not trusted (requires execution policy Bypass, current $executionPolicy)"
+    }
+    else {
+        $PowerShellGallery = Get-PSRepository -Name PSGallery -ErrorAction SilentlyContinue
+        if (-not $PowerShellGallery) {
+            $detail = 'repository not registered'
         }
-        return $false
+        elseif ($PowerShellGallery.InstallationPolicy -eq 'Trusted') {
+            $success = $true
+            $detail = 'Trusted'
+        }
+        else {
+            $detail = "$($PowerShellGallery.InstallationPolicy) (expected Trusted)"
+        }
     }
     #=================================================
-    # Test PSRepository PSGallery
-    $PowerShellGallery = Get-PSRepository -Name PSGallery -ErrorAction SilentlyContinue
-    if (-not $PowerShellGallery) {
-        if ($Interactive) {
-            Write-Host -ForegroundColor Gray "[✗] PSGallery Repository was NOT found"
-        }
-        return $false
-    }
-    #=================================================
-    # Test PSRepository PSGallery InstallationPolicy
-    if ($PowerShellGallery.InstallationPolicy -eq 'Trusted') {
-        if ($Interactive) {
-            Write-Host -ForegroundColor Green "[✓] PSGallery Repository Installation Policy is Trusted"
-        }
-        return $true
-    }
+    # Results
     if ($Interactive) {
-        Write-Host -ForegroundColor Gray "[✗] PSGallery Repository Installation Policy is NOT Trusted [Current: $($PowerShellGallery.InstallationPolicy)]"
+        if ($success) {
+            Write-WinpeResult Pass 'PSGallery repository' $detail
+        }
+        else {
+            Write-WinpeResult Fail 'PSGallery repository' $detail
+        }
     }
-    return $false
+    return $success
     #=================================================
 }
 function Repair-WinpePSGalleryTrust {
@@ -1561,17 +1780,17 @@ function Repair-WinpePSGalleryTrust {
     #=================================================
     # Success
     if ($results -eq $true) {
+        if ($Interactive) { $null = Test-WinpePSGalleryTrust -Interactive }
         return
     }
     #=================================================
     # Repair
+    if ($Interactive) { Write-WinpeResult Repair 'PSGallery repository' 'Setting InstallationPolicy to Trusted' }
     try {
-        Write-Host -ForegroundColor DarkGray "[→] $($MyInvocation.MyCommand.Name)"
         Set-PSRepository -Name PSGallery -InstallationPolicy Trusted -ErrorAction Stop
     }
     catch {
-        Write-Host -ForegroundColor Red "[✗] $($MyInvocation.MyCommand.Name)"
-        Write-Host -ForegroundColor Red $_
+        Write-WinpeError -Name $MyInvocation.MyCommand.Name -ErrorRecord $_
         throw
     }
     #=================================================
@@ -1596,16 +1815,19 @@ function Test-WinpeFileAzcopyExe {
     #=================================================
     # Test
     $azcopyPath = "$env:SystemRoot\System32\azcopy.exe"
-    if (Test-Path $azcopyPath) {
-        if ($Interactive) {
-            Write-Host -ForegroundColor Green "[✓] Microsoft AzCopy"
-        }
-        return $true
-    }
+    $success = Test-Path $azcopyPath
+    #=================================================
+    # Results
     if ($Interactive) {
-        Write-Host -ForegroundColor Gray "[✗] Microsoft AzCopy is NOT installed"
+        if ($success) {
+            $azcopy = Get-Item -Path $azcopyPath
+            Write-WinpeResult Pass 'azcopy.exe' "installed $($script:WinpeDot) $([math]::Round($azcopy.Length / 1MB)) MB"
+        }
+        else {
+            Write-WinpeResult Fail 'azcopy.exe' 'not installed' -Hint $azcopyPath
+        }
     }
-    return $false
+    return $success
     #=================================================
 }
 
@@ -1621,11 +1843,12 @@ function Repair-WinpeFileAzcopyExe {
     #=================================================
     # Success
     if ($results -eq $true) {
+        if ($Interactive) { $null = Test-WinpeFileAzcopyExe -Interactive }
         return
     }
     #=================================================
     # Repair
-    Write-Host -ForegroundColor DarkGray "[→] $($MyInvocation.MyCommand.Name)"
+    if ($Interactive) { Write-WinpeResult Repair 'azcopy.exe' 'Downloading from aka.ms' }
     $azcopyPath = "$env:SystemRoot\System32\azcopy.exe"
     $tempZip = "$env:TEMP\azcopy.zip"
     $tempDir = "$env:TEMP\azcopy"
@@ -1641,21 +1864,19 @@ function Repair-WinpeFileAzcopyExe {
         else {
             throw "Unsupported processor architecture: $env:PROCESSOR_ARCHITECTURE"
         }
-        # Write-Host -ForegroundColor DarkGray $downloadUrl
 
         Invoke-WinpeDownload -Uri $downloadUrl -Destination $tempZip -AllowCurlFallback
-        
+
         # Extract
         $null = New-Item -Path $tempDir -ItemType Directory -Force
         Expand-Archive -Path $tempZip -DestinationPath $tempDir -Force -ErrorAction Stop
-        
+
         # Install
-        Get-ChildItem $tempDir -Include 'azcopy.exe' -Recurse -ErrorAction Stop | 
+        Get-ChildItem $tempDir -Include 'azcopy.exe' -Recurse -ErrorAction Stop |
             ForEach-Object { Copy-Item -Path $_.FullName -Destination $azcopyPath -Force -ErrorAction Stop }
     }
     catch {
-        Write-Host -ForegroundColor Red "[✗] $($MyInvocation.MyCommand.Name)"
-        Write-Host -ForegroundColor Red $_
+        Write-WinpeError -Name $MyInvocation.MyCommand.Name -ErrorRecord $_
         throw
     }
     finally {
@@ -1663,7 +1884,15 @@ function Repair-WinpeFileAzcopyExe {
         if (Test-Path $tempZip) { Remove-Item $tempZip -Force -ErrorAction SilentlyContinue }
         if (Test-Path $tempDir) { Remove-Item $tempDir -Recurse -Force -ErrorAction SilentlyContinue }
     }
-    $results = Test-WinpeFileAzcopyExe
+    #=================================================
+    # Test Again
+    if ($Interactive) {
+        $results = Test-WinpeFileAzcopyExe -Interactive
+    }
+    else {
+        $results = Test-WinpeFileAzcopyExe
+    }
+    #=================================================
 }
 #endregion
 
@@ -1675,39 +1904,26 @@ function winpe-RepairTls {
         $Force
     )
 
-    if ([Net.ServicePointManager]::SecurityProtocol -band [Net.SecurityProtocolType]::Tls12) {
-        Write-Host "TLS 1.2 is already enabled"
-    } else {
-        Write-Host "TLS 1.2 is NOT enabled"
-    }
-
-    $currentProtocols = [Net.ServicePointManager]::SecurityProtocol
-    $hasTls12 = $currentProtocols -band [Net.SecurityProtocolType]::Tls12
-    Write-Host "Current protocols: $currentProtocols"
-    Write-Host "TLS 1.2 enabled: $($hasTls12 -ne 0)"
-
-    pause
-
     $SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol
 
     if ($SecurityProtocol -band [Net.SecurityProtocolType]::Tls12) {
-        Write-Host -ForegroundColor DarkGray "[✓] Transport Layer Security [Tls12]"
+        Write-WinpeResult Pass 'Transport Layer Security' "Tls12 enabled [$SecurityProtocol]"
         return
     }
 
     if (-not ($Force)) {
-        Write-Host -ForegroundColor Yellow "[!] Transport Layer Security should be set to Tls12"
+        Write-WinpeResult Warn 'Transport Layer Security' "Tls12 is not enabled [$SecurityProtocol]"
         return
     }
 
     # Repair
-    Write-Host -ForegroundColor DarkGray "[→] $($MyInvocation.MyCommand.Name)"
+    Write-WinpeResult Repair 'Transport Layer Security' 'Enabling Tls12'
     try {
-        Write-Host -ForegroundColor DarkGray "[✓] Transport Layer Security [Tls12] repaired"
         [Net.ServicePointManager]::SecurityProtocol = $SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        Write-WinpeResult Pass 'Transport Layer Security' "Tls12 enabled [$([Net.ServicePointManager]::SecurityProtocol)]"
     }
     catch {
-        Write-Host -ForegroundColor Gray "[✗] $($MyInvocation.MyCommand.Name) failed: $_"
+        Write-WinpeError -Name $MyInvocation.MyCommand.Name -ErrorRecord $_
         throw
     }
 }
@@ -1724,19 +1940,17 @@ function winpe-InstallDotNetCore {
     $dotNetCoreDir = Join-Path -Path $env:ProgramFiles -ChildPath 'dotnet'
 
     try {
-        Write-Host -ForegroundColor DarkGray "[→] Downloading .NET Runtime"
+        Write-WinpeResult Repair '.NET Runtime' 'Downloading 10.0.1'
         Invoke-WinpeDownload -Uri $dotNetCoreUrl -Destination $dotNetCoreZip -AllowCurlFallback
-        Write-Host -ForegroundColor Green "[✓] .NET Runtime downloaded successfully"
 
-        Write-Host -ForegroundColor DarkGray "[→] Extracting .NET Runtime"
         if (-not (Test-Path $dotNetCoreDir)) {
             $null = New-Item -Path $dotNetCoreDir -ItemType Directory -Force
         }
         Expand-Archive -Path $dotNetCoreZip -DestinationPath $dotNetCoreDir -Force -ErrorAction Stop
-        Write-Host -ForegroundColor Green "[✓] .NET Runtime installed successfully to $dotNetCoreDir"
+        Write-WinpeResult Pass '.NET Runtime' "installed [10.0.1] $dotNetCoreDir"
     }
     catch {
-        Write-Host -ForegroundColor Gray "[✗] Failed to install .NET Runtime: $_"
+        Write-WinpeError -Name $MyInvocation.MyCommand.Name -ErrorRecord $_
         throw
     }
     finally {
@@ -1754,51 +1968,56 @@ function winpe-InstallPowerShellModule {
         [System.Management.Automation.SwitchParameter]
         $Force
     )
+    $label = "$Name module"
 
-    $InstalledModule = Get-Module -Name $Name -ListAvailable -ErrorAction SilentlyContinue | 
-        Sort-Object Version -Descending | 
+    $InstalledModule = Get-Module -Name $Name -ListAvailable -ErrorAction SilentlyContinue |
+        Sort-Object Version -Descending |
         Select-Object -First 1
 
     # If installed and not forcing, check for updates
     if ($InstalledModule -and -not $Force) {
         try {
             $GalleryModule = Find-Module -Name $Name -ErrorAction SilentlyContinue -WarningAction SilentlyContinue
-            
+
             if ($GalleryModule -and ([version]$GalleryModule.Version -gt [version]$InstalledModule.Version)) {
-                Write-Host -ForegroundColor DarkGray "[→] Install-Module -Name $Name -Force -Scope AllUsers -SkipPublisherCheck -AllowClobber"
+                Write-WinpeResult Repair $label "Updating $($InstalledModule.Version) to $($GalleryModule.Version) from PowerShell Gallery"
                 Install-Module -Name $Name -Force -Scope AllUsers -SkipPublisherCheck -AllowClobber -ErrorAction Stop -WarningAction SilentlyContinue
-                Write-Host -ForegroundColor Green "[✓] $Name [$($GalleryModule.Version)]"
+                Import-Module -Name $Name -Force -DisableNameChecking -ErrorAction SilentlyContinue
+                Write-WinpeResult Pass $label "$($GalleryModule.Version) (latest)"
                 return
             }
-            
+
             # Already installed and current
             Import-Module -Name $Name -Force -DisableNameChecking -ErrorAction SilentlyContinue
-            Write-Host -ForegroundColor Green "[✓] $Name [$($InstalledModule.Version)]"
+            if ($GalleryModule) {
+                Write-WinpeResult Pass $label "$($InstalledModule.Version) (latest)"
+            }
+            else {
+                Write-WinpeResult Pass $label "$($InstalledModule.Version) (could not check PowerShell Gallery for updates)"
+            }
             return
         }
         catch {
-            Write-Host -ForegroundColor Red "[✗] $($MyInvocation.MyCommand.Name)"
-            Write-Host -ForegroundColor Red $_
+            Write-WinpeError -Name $MyInvocation.MyCommand.Name -ErrorRecord $_
             throw
         }
     }
 
     # Module not installed or forced, install it
     try {
-        Write-Host -ForegroundColor DarkGray "[→] Install-Module -Name $Name -Scope AllUsers -Force -SkipPublisherCheck -AllowClobber"
+        Write-WinpeResult Repair $label 'Installing from PowerShell Gallery'
         $GalleryModule = Find-Module -Name $Name -ErrorAction Stop -WarningAction SilentlyContinue
-        
+
         if (-not $GalleryModule) {
             throw "Module $Name not found in PowerShell Gallery"
         }
 
         Install-Module -Name $Name -Scope AllUsers -Force -SkipPublisherCheck -AllowClobber -ErrorAction Stop -WarningAction SilentlyContinue
         Import-Module -Name $Name -Force -DisableNameChecking -ErrorAction Stop
-        Write-Host -ForegroundColor Green "[✓] $Name [$($GalleryModule.Version)]"
+        Write-WinpeResult Pass $label "$($GalleryModule.Version) (latest)"
     }
     catch {
-        Write-Host -ForegroundColor Red "[✗] $($MyInvocation.MyCommand.Name)"
-        Write-Host -ForegroundColor Red $_
+        Write-WinpeError -Name $MyInvocation.MyCommand.Name -ErrorRecord $_
         throw
     }
 }
@@ -1810,10 +2029,10 @@ function winpe-InstallZip {
     # requires both 7zr.exe and 7za.exe
     $zip7rPath = "$env:SystemRoot\System32\7zr.exe"
     $zip7aPath = "$env:SystemRoot\System32\7za.exe"
-    
+
     if ((Test-Path $zip7rPath) -and (Test-Path $zip7aPath)) {
         $zip = Get-Item -Path $zip7rPath
-        Write-Host -ForegroundColor DarkGray "[✓] 7-Zip [$($zip.VersionInfo.FileVersion)]"
+        Write-WinpeResult Pass '7-Zip' "$($zip.VersionInfo.FileVersion)"
         return
     }
 
@@ -1822,15 +2041,14 @@ function winpe-InstallZip {
         $tempZip = "$env:TEMP\7z2501-extra.7z"
         $tempDir = "$env:TEMP\7za"
 
-        Write-Host -ForegroundColor DarkCyan "[→] 7-Zip [25.01]"
-        Write-Host -ForegroundColor DarkGray $downloadUrl
-        
+        Write-WinpeResult Repair '7-Zip' "Downloading 25.01" -Hint $downloadUrl
+
         Invoke-WinpeDownload -Uri $downloadUrl -Destination $tempZip -AllowCurlFallback
-        
+
         # Extract
         $null = New-Item -Path $tempDir -ItemType Directory -Force
         Expand-Archive -Path $tempZip -DestinationPath $tempDir -Force -ErrorAction Stop
-        
+
         # Install
         if ($env:PROCESSOR_ARCHITECTURE -eq "AMD64") {
             Copy-Item -Path "$tempDir\7za\x64\*" -Destination $env:SystemRoot\System32 -Recurse -Force -ErrorAction Stop
@@ -1839,23 +2057,18 @@ function winpe-InstallZip {
             Copy-Item -Path "$tempDir\7za\arm64\*" -Destination $env:SystemRoot\System32 -Recurse -Force -ErrorAction Stop
         }
 
-        Write-Host -ForegroundColor Green "[✓] 7-Zip [25.01]"
+        Write-WinpeResult Pass '7-Zip' '25.01'
     }
     catch {
-        Write-Host -ForegroundColor Gray "[✗] 7-Zip [25.01] failed: $_"
+        Write-WinpeError -Name $MyInvocation.MyCommand.Name -ErrorRecord $_
         throw
-    }
-    finally {
-        # Cleanup
-        # if (Test-Path $tempZip) { Remove-Item $tempZip -Force -ErrorAction SilentlyContinue }
-        # if (Test-Path $tempDir) { Remove-Item $tempDir -Recurse -Force -ErrorAction SilentlyContinue }
     }
 }
 
 Add-Type -Namespace Win32 -Name NativeMethods -MemberDefinition @"
   [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Auto)]
   public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);
-"@
+"@ -ErrorAction SilentlyContinue
 
 function Send-SettingChange {
   $HWND_BROADCAST = [IntPtr] 0xffff;
