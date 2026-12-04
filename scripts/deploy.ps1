@@ -1,16 +1,16 @@
 <#PSScriptInfo
-.VERSION 26.01.20
+.VERSION 26.12.04
 .GUID 6f1ad863-b4de-4272-93b5-4aff0b4eb00a
 .AUTHOR David Segura @OSDeploy
 .COMPANYNAME Recast Software
 .COPYRIGHT (c) 2026 David Segura | Recast Software. All rights reserved.
 .TAGS OSDeploy OSDCloud WinPE OOBE Windows AutoPilot
-.LICENSEURI 
+.LICENSEURI
 .PROJECTURI https://github.com/OSDeploy/osdcloud.live
-.ICONURI 
-.EXTERNALMODULEDEPENDENCIES 
-.REQUIREDSCRIPTS 
-.EXTERNALSCRIPTDEPENDENCIES 
+.ICONURI
+.EXTERNALMODULEDEPENDENCIES
+.REQUIREDSCRIPTS
+.EXTERNALSCRIPTDEPENDENCIES
 .RELEASENOTES
 Script should be executed in a Command Prompt using the following command
 powershell Invoke-Expression -Command (Invoke-RestMethod -Uri deploy.osdcloud.live)
@@ -24,7 +24,7 @@ powershell iex (irm deploy.osdcloud.live)
 .DESCRIPTION
     PowerShell Script which supports the OSDCloud environment
 .NOTES
-    Version 26.02.06
+    Version 26.12.04
 .LINK
     https://raw.githubusercontent.com/OSDeploy/osdcloud.live/main/scripts/deploy.osdcloud.live.ps1
 .EXAMPLE
@@ -34,20 +34,31 @@ powershell iex (irm deploy.osdcloud.live)
 param()
 $startTime = Get-Date
 $scriptName = 'deploy.osdcloud.live'
-$scriptVersion = '26.02.06'
 $eventName = 'osdcloud_live_deploy'
 #=================================================
-Write-Host -ForegroundColor DarkCyan "OSDCloud Live collects diagnostic data to improve functionality"
-Write-Host -ForegroundColor DarkCyan "By using OSDCloud Live, you consent to the collection of diagnostic data as outlined in the privacy policy"
-Write-Host -ForegroundColor DarkGray "https://github.com/OSDeploy/osdcloud.live/privacy.md"
-Write-Host ""
-Write-Host -ForegroundColor DarkGray "Press Ctrl+C to cancel. Resuming in 5 seconds..."
-Start-Sleep -Seconds 5
-Write-Host ""
+#region Banner
+$uiRule = [string][char]0x2500
+$uiDot = [string][char]0x00B7
+Write-Host ''
+Write-Host -ForegroundColor Cyan -NoNewline '  OSDCloud Live '
+Write-Host -ForegroundColor DarkGray -NoNewline "$uiDot "
+Write-Host -ForegroundColor White $scriptName
+Write-Host -ForegroundColor DarkGray ('  ' + ($uiRule * 70))
+Write-Host -ForegroundColor Gray '  OSDCloud Live collects diagnostic data to improve functionality.'
+Write-Host -ForegroundColor Gray '  By continuing, you consent to this collection as described in the privacy policy:'
+Write-Host -ForegroundColor DarkCyan '  https://github.com/RecastSoftware/RecastOSDCloud/blob/main/PRIVACY.md'
+Write-Host ''
+for ($countdown = 5; $countdown -gt 0; $countdown--) {
+    Write-Host -ForegroundColor DarkGray -NoNewline "`r  Press Ctrl+C to cancel. Continuing in $countdown seconds... "
+    Start-Sleep -Seconds 1
+}
+Write-Host -ForegroundColor DarkGray "`r  Press Ctrl+C to cancel. Continuing...                  "
+#endregion
 #=================================================
 #region Initialize
 $Transcript = "$((Get-Date).ToString('yyyy-MM-dd-HHmmss'))-$scriptName.log"
-$null = Start-Transcript -Path (Join-Path "$env:SystemRoot\Temp" $Transcript) -ErrorAction Ignore
+$transcriptPath = Join-Path "$env:SystemRoot\Temp" $Transcript
+$null = Start-Transcript -Path $transcriptPath -ErrorAction Ignore
 if ($env:SystemDrive -eq 'X:') {
     $deploymentPhase = 'WinPE'
 }
@@ -61,7 +72,7 @@ else {
 $whoiam = [system.security.principal.windowsidentity]::getcurrent().name
 $isElevated = ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole] "Administrator")
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-Write-Host -ForegroundColor DarkGray "OSDCloud Live Test [$deploymentPhase]"
+Write-Host -ForegroundColor DarkGray "  $deploymentPhase $uiDot $whoiam $uiDot Log $transcriptPath"
 #endregion
 #=================================================
 #region OSDCloud Live Analytics
@@ -195,30 +206,31 @@ Send-OSDCloudLiveEvent -EventName $eventName -ApiKey $postApi -DistinctId $disti
 #region WinPE
 if ($deploymentPhase -eq 'WinPE') {
     Invoke-Expression -Command (Invoke-RestMethod -Uri 'https://raw.githubusercontent.com/OSDeploy/osdcloud.live/main/modules/winpe.psm1')
-    # winpe-RepairTls
-    $Dism = Test-WinpePowerShellModuleDism
-    if ($Dism -ne $true) {
-        Write-Host -ForegroundColor Red "[!] OSDCloud deployment cannot continue without the DISM PowerShell module."
-    }
-    $Storage = Test-WinpePowerShellModuleStorage
-    if ($Storage -ne $true) {
-        Write-Host -ForegroundColor Red "[!] OSDCloud deployment cannot continue without the Storage PowerShell module."
-    }
+    Write-WinpeDeviceSummary
+    Write-WinpeSection 'Requirements'
+    $Dism = Test-WinpePowerShellModuleDism -Interactive
+    $Storage = Test-WinpePowerShellModuleStorage -Interactive
     if ($Dism -ne $true -or $Storage -ne $true) {
-        $EndTime = Get-Date
-        $TotalSeconds = [math]::Round(($EndTime - $StartTime).TotalSeconds, 2)
-        Write-Host -ForegroundColor DarkGray "[i] Finished in $TotalSeconds seconds"
+        Write-Host ''
+        Write-Host -ForegroundColor Red '  OSDCloud deployment cannot continue without the DISM and Storage PowerShell modules.'
+        Write-WinpeSummary -StartTime $startTime -LogPath $transcriptPath
         $null = Stop-Transcript -ErrorAction Ignore
         Break
     }
+    Write-WinpeSection 'Network'
+    $null = Test-WinpeInternetConnection -Interactive
+    Write-WinpeSection 'PowerShell environment'
     Repair-WinpeExecutionPolicyBypass -Interactive
     Repair-WinpeUserShellFolders -Interactive
     Repair-WinpeRegistryEnvironment -Interactive
     Repair-WinpeSessionEnvironment -Interactive
     Repair-WinpePowerShellProfilePaths -Interactive
     Repair-WinpePowerShellProfile -Interactive
+    Write-WinpeSection 'Time'
     Repair-WinpeRealTimeClockUTC -Interactive
     Repair-WinpeTimeService -Interactive
+    $null = Test-WinpeNetworkTime -Interactive
+    Write-WinpeSection 'Tools and package management'
     Repair-WinpeFileCurlExe -Interactive
     Repair-WinpePackageManagement -Interactive
     Repair-WinpeNugetPackageProvider -Interactive
@@ -227,16 +239,18 @@ if ($deploymentPhase -eq 'WinPE') {
     Update-WinpePowerShellGetVersion -Interactive
     Repair-WinpePSGalleryTrust -Interactive
     Repair-WinpeFileAzcopyExe -Interactive
+    Write-WinpeSection 'OSDCloud'
     winpe-InstallPowerShellModule -Name OSDCloud
-    $EndTime = Get-Date
-    $TotalSeconds = [math]::Round(($EndTime - $StartTime).TotalSeconds, 2)
-    Write-Host -ForegroundColor DarkGray "[i] Finished in $TotalSeconds seconds"
+    Write-WinpeSummary -StartTime $startTime -LogPath $transcriptPath
     $null = Stop-Transcript -ErrorAction Ignore
+    Write-Host -ForegroundColor Cyan "  Starting Deploy-OSDCloud $uiDot $((Get-Date).ToString('HH:mm:ss'))"
+    Write-Host ''
     Deploy-OSDCloud
 }
+else {
+    Write-Host ''
+    Write-Host -ForegroundColor Yellow "  $scriptName runs in WinPE. There is nothing to do in the $deploymentPhase phase."
+    Write-Host ''
+    $null = Stop-Transcript -ErrorAction Ignore
+}
 #endregion
-#=================================================
-$EndTime = Get-Date
-$TotalSeconds = [math]::Round(($EndTime - $StartTime).TotalSeconds, 2)
-# Write-Host
-# Write-Host -ForegroundColor DarkGray "[✓] Total Time: $TotalSeconds seconds"
