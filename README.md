@@ -30,7 +30,7 @@ The script enumerates connected devices with `pnputil.exe` and exports their ins
 
 Each run replaces the previous export for the same device and Windows build, so the folders contain only the current drivers. It creates separate Windows and WinPE driver collections, organized by device class, manufacturer, and device description. WinPE exports are limited to driver classes selected for WinPE; the Windows collection includes the enumerated OEM drivers. Each collection also includes:
 
-- `drivers.md`: a readable report with the device, BIOS and Windows build, followed by one row per driver: class, manufacturer, device, driver version and date, INF name, provider, exported size, whether it is in the WinPE collection, and export status.
+- `drivers.html`: a report to open in any browser, with no internet connection needed. It shows the device, BIOS and Windows build, totals, and one row per driver: class, manufacturer, device and hardware ID, driver version and date, INF name, provider, exported size, whether it is in the WinPE collection, and export status. Software drivers that were not exported are listed with the reason. The table can be searched, filtered and sorted.
 - `drivers.csv`: the same rows plus the signer, hardware ID, device instance ID and export folder of each driver, for spreadsheets or scripts.
 - `pnputil.txt`: the raw `pnputil.exe` device inventory.
 

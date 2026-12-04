@@ -57,6 +57,7 @@ else {
 - **Early stops at top level:** a stop at the script's top level uses `Break`, as deploy does when DISM or Storage is missing. That ends the iex'd script without closing the user's console, which `exit` would do.
 - **Summary before handoff:** print the summary before handing over to a long-running command such as `Deploy-OSDCloud`, so the results are still on screen above its output.
 - **Scripts for full Windows:** scripts that run in full Windows (like exportoem) don't load the module. They print their own output, in the same style: indented two spaces, with the `[char]` glyphs.
+- **exportoem:** for its driver export, classification, staging and HTML/CSV reports, use the exportoem skill.
 
 ## Console style
 

@@ -240,8 +240,9 @@ function Get-ExportFolderSize {
 
 function Write-ExportReport {
     <#
-    Writes drivers.md (readable) and drivers.csv (for scripts and spreadsheets)
-    into an export folder. -WinPE limits the report to the drivers exported for WinPE.
+    Writes drivers.html (a self-contained report to open in a browser) and drivers.csv
+    (for spreadsheets and scripts) into an export folder.
+    -WinPE limits the report to the drivers exported for WinPE.
     #>
     param (
         [string]$Path,
@@ -252,6 +253,9 @@ function Write-ExportReport {
     if ($WinPE) { $Rows = @($Rows | Where-Object { $_.WinPE -eq 'Yes' }) }
     $Rows = @($Rows)
     $exportedRows = @($Rows | Where-Object { $_.Status -eq 'Exported' })
+    $failedRows = @($Rows | Where-Object { $_.Status -like 'Failed*' })
+    $skippedRows = @($Rows | Where-Object { $_.Status -like 'Skipped*' })
+    $winpeRows = @($exportedRows | Where-Object { $_.WinPE -eq 'Yes' })
     $totalBytes = ($exportedRows | Measure-Object -Property SizeBytes -Sum).Sum
     if (-not $totalBytes) { $totalBytes = 0 }
 
@@ -259,42 +263,152 @@ function Write-ExportReport {
     $Rows | Select-Object -Property * -ExcludeProperty SizeBytes |
         Export-Csv -Path (Join-Path $Path 'drivers.csv') -NoTypeInformation -Encoding UTF8
 
-    # Markdown
-    function ConvertTo-MdCell { param($Value) (([string]$Value) -replace '\|', '\|' -replace '\r?\n', ' ').Trim() }
-    $collection = if ($WinPE) { 'WinPE drivers' } else { 'Windows drivers' }
-    $md = New-Object System.Collections.Generic.List[string]
-    $md.Add("# OEM driver report: $collection")
-    $md.Add('')
-    $md.Add('| | |')
-    $md.Add('|---|---|')
-    $md.Add("| Device | $(ConvertTo-MdCell $reportDeviceName) |")
-    $md.Add("| Manufacturer | $(ConvertTo-MdCell $deviceManufacturer) |")
-    $md.Add("| Model ID | $(ConvertTo-MdCell $deviceModelId) |")
-    $md.Add("| BIOS | $(ConvertTo-MdCell $computerInfo.BiosSMBIOSBIOSVersion) |")
-    $md.Add("| Windows | $windowsBuild $driverArchitecture |")
-    $md.Add("| Exported | $((Get-Date).ToString('yyyy-MM-dd HH:mm')) by $scriptName |")
-    $md.Add("| Drivers | $($exportedRows.Count) exported, $(Format-ExportSize $totalBytes) |")
-    $failedRows = @($Rows | Where-Object { $_.Status -like 'Failed*' })
+    # HTML
+    function ConvertTo-HtmlText { param($Value) [System.Net.WebUtility]::HtmlEncode([string]$Value) }
+    if ($WinPE) { $collection = 'WinPE drivers' } else { $collection = 'Windows drivers' }
+    $exportedAt = (Get-Date).ToString('yyyy-MM-dd HH:mm')
+
+    $facts = [ordered]@{
+        'Device'       = $reportDeviceName
+        'Manufacturer' = $deviceManufacturer
+        'Model ID'     = $deviceModelId
+        'BIOS'         = $computerInfo.BiosSMBIOSBIOSVersion
+        'Windows'      = "$windowsBuild $driverArchitecture"
+        'Exported'     = "$exportedAt by $scriptName"
+    }
+    $factHtml = ($facts.GetEnumerator() | ForEach-Object {
+            "<div class=`"fact`"><span>$(ConvertTo-HtmlText $_.Key)</span><strong>$(ConvertTo-HtmlText $_.Value)</strong></div>"
+        }) -join "`n"
+
+    $stats = @(
+        "<div class=`"stat ok`"><strong>$($exportedRows.Count)</strong><span>exported</span></div>"
+        "<div class=`"stat`"><strong>$(ConvertTo-HtmlText (Format-ExportSize $totalBytes))</strong><span>total size</span></div>"
+    )
+    if (-not $WinPE) {
+        $stats += "<div class=`"stat pe`"><strong>$($winpeRows.Count)</strong><span>also in WinPE</span></div>"
+        $stats += "<div class=`"stat muted`"><strong>$($skippedRows.Count)</strong><span>software, not exported</span></div>"
+    }
     if ($failedRows.Count -gt 0) {
-        $md.Add("| Failed | $($failedRows.Count) (see Status) |")
+        $stats += "<div class=`"stat bad`"><strong>$($failedRows.Count)</strong><span>failed</span></div>"
     }
-    $skippedRows = @($Rows | Where-Object { $_.Status -like 'Skipped*' })
-    if ($skippedRows.Count -gt 0) {
-        $md.Add("| Not exported | $($skippedRows.Count) software drivers (listed with Status Skipped) |")
+
+    $rowHtml = foreach ($row in $Rows) {
+        if ($row.Status -eq 'Exported') { $state = 'exported'; $badge = 'Exported' }
+        elseif ($row.Status -like 'Failed*') { $state = 'failed'; $badge = 'Failed' }
+        else { $state = 'skipped'; $badge = 'Software' }
+        $reason = ($row.Status -replace '^(Skipped|Failed):\s*', '')
+        $winpeCell = ''
+        if ($row.WinPE -eq 'Yes') { $winpeCell = '<span class="tag pe">WinPE</span>' }
+        $search = "$($row.Class) $($row.Manufacturer) $($row.Device) $($row.Version) $($row.Inf) $($row.Provider) $($row.HardwareId) $($row.Status)".ToLower()
+        @"
+<tr data-state="$state" data-winpe="$($row.WinPE)" data-search="$(ConvertTo-HtmlText $search)">
+<td><span class="badge $state" title="$(ConvertTo-HtmlText $reason)">$badge</span></td>
+<td>$(ConvertTo-HtmlText $row.Class)</td>
+<td>$(ConvertTo-HtmlText $row.Manufacturer)</td>
+<td><div class="dev">$(ConvertTo-HtmlText $row.Device)</div><div class="sub">$(ConvertTo-HtmlText $row.HardwareId)</div>$(if ($state -ne 'exported') { "<div class=`"sub why`">$(ConvertTo-HtmlText $reason)</div>" })</td>
+<td class="mono">$(ConvertTo-HtmlText $row.Version)</td>
+<td class="mono">$(ConvertTo-HtmlText $row.Date)</td>
+<td class="mono">$(ConvertTo-HtmlText $row.Inf)</td>
+<td>$(ConvertTo-HtmlText $row.Provider)</td>
+<td class="num" data-sort="$([long]$row.SizeBytes)">$(ConvertTo-HtmlText $row.Size)</td>
+<td>$winpeCell</td>
+</tr>
+"@
     }
-    $md.Add('')
-    $md.Add('## Drivers')
-    $md.Add('')
-    $md.Add('| Class | Manufacturer | Device | Version | Date | INF | Provider | Size | WinPE | Status |')
-    $md.Add('|---|---|---|---|---|---|---|---:|---|---|')
-    foreach ($row in $Rows) {
-        $cells = @($row.Class, $row.Manufacturer, $row.Device, $row.Version, $row.Date, $row.Inf, $row.Provider, $row.Size, $row.WinPE, $row.Status) |
-            ForEach-Object { ConvertTo-MdCell $_ }
-        $md.Add('| ' + ($cells -join ' | ') + ' |')
+
+    # The WinPE report only holds exported WinPE drivers, so it gets the search box without filters
+    $filterButtons = ''
+    if (-not $WinPE) {
+        $filterButtons = '<button data-filter="all" class="on">All</button><button data-filter="exported">Exported</button>' +
+            '<button data-filter="winpe">WinPE</button><button data-filter="skipped">Software</button>'
+        if ($failedRows.Count -gt 0) { $filterButtons += '<button data-filter="failed">Failed</button>' }
     }
-    $md.Add('')
-    $md.Add('drivers.csv has the same rows plus the signer, hardware ID, instance ID and export folder of each driver.')
-    Set-Content -Path (Join-Path $Path 'drivers.md') -Value $md -Encoding UTF8
+
+    $style = @'
+:root{--bg:#f6f7f9;--card:#fff;--text:#1b1f24;--muted:#667085;--line:#e4e7ec;--accent:#0b63ce;--ok:#067647;--okbg:#ecfdf3;--pe:#175cd3;--pebg:#eff8ff;--bad:#b42318;--badbg:#fef3f2;--skip:#667085;--skipbg:#f2f4f7}
+@media (prefers-color-scheme:dark){:root{--bg:#0f1115;--card:#171a21;--text:#e6e8eb;--muted:#98a2b3;--line:#2a2f3a;--accent:#5aa2ff;--ok:#47cd89;--okbg:#0b2a1c;--pe:#84caff;--pebg:#0b2240;--bad:#f97066;--badbg:#3a1412;--skip:#98a2b3;--skipbg:#232833}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px/1.45 "Segoe UI",system-ui,sans-serif}
+main{max-width:1400px;margin:0 auto;padding:32px 24px 48px}
+header h1{margin:0;font-size:22px;font-weight:600}header p{margin:4px 0 0;color:var(--muted)}
+.facts{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:1px;background:var(--line);border:1px solid var(--line);border-radius:10px;overflow:hidden;margin:20px 0}
+.fact{background:var(--card);padding:12px 16px}.fact span{display:block;color:var(--muted);font-size:12px}.fact strong{font-weight:600;word-break:break-word}
+.stats{display:flex;flex-wrap:wrap;gap:12px;margin-bottom:20px}
+.stat{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 18px;min-width:140px}
+.stat strong{display:block;font-size:22px;font-weight:600}.stat span{color:var(--muted);font-size:12px}
+.stat.ok strong{color:var(--ok)}.stat.pe strong{color:var(--pe)}.stat.bad strong{color:var(--bad)}.stat.muted strong{color:var(--skip)}
+.tools{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:12px}
+.tools input{flex:1;min-width:220px;padding:8px 12px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--text);font:inherit}
+.tools button{padding:7px 14px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--text);font:inherit;cursor:pointer}
+.tools button.on{background:var(--accent);border-color:var(--accent);color:#fff}
+.count{color:var(--muted);font-size:12px;margin-left:auto}
+.wrap{background:var(--card);border:1px solid var(--line);border-radius:10px;overflow:auto}
+table{width:100%;border-collapse:collapse}
+th{position:sticky;top:0;background:var(--card);text-align:left;font-size:12px;font-weight:600;color:var(--muted);padding:10px 12px;border-bottom:1px solid var(--line);cursor:pointer;white-space:nowrap;user-select:none}
+th.sorted::after{content:" \25B4"}th.sorted.desc::after{content:" \25BE"}
+td{padding:10px 12px;border-bottom:1px solid var(--line);vertical-align:top}tr:last-child td{border-bottom:0}
+tr[data-state=skipped] td{color:var(--muted)}
+.dev{font-weight:500}.sub{color:var(--muted);font-size:12px;word-break:break-all}.why{font-style:italic}
+.mono{font-family:Consolas,"Cascadia Mono",monospace;font-size:13px;white-space:nowrap}.num{text-align:right;white-space:nowrap}
+.badge,.tag{display:inline-block;padding:2px 8px;border-radius:999px;font-size:12px;font-weight:600;white-space:nowrap}
+.badge.exported{color:var(--ok);background:var(--okbg)}.badge.failed{color:var(--bad);background:var(--badbg)}.badge.skipped{color:var(--skip);background:var(--skipbg)}
+.tag.pe{color:var(--pe);background:var(--pebg)}
+footer{margin-top:16px;color:var(--muted);font-size:12px}
+'@
+    $scriptJs = @'
+(function(){
+var rows=[].slice.call(document.querySelectorAll('tbody tr')),q=document.getElementById('q'),filter='all',count=document.getElementById('count');
+function apply(){var t=q.value.trim().toLowerCase(),n=0;rows.forEach(function(r){var s=r.dataset.state,ok=filter==='all'||(filter==='winpe'?(r.dataset.winpe==='Yes'&&s==='exported'):s===filter);ok=ok&&(!t||r.dataset.search.indexOf(t)>=0);r.style.display=ok?'':'none';if(ok)n++});count.textContent=n+' of '+rows.length+' drivers'}
+q.addEventListener('input',apply);
+[].forEach.call(document.querySelectorAll('.tools button'),function(b){b.addEventListener('click',function(){[].forEach.call(document.querySelectorAll('.tools button'),function(x){x.classList.remove('on')});b.classList.add('on');filter=b.dataset.filter;apply()})});
+[].forEach.call(document.querySelectorAll('th'),function(th,i){th.addEventListener('click',function(){var desc=th.classList.contains('sorted')&&!th.classList.contains('desc');[].forEach.call(document.querySelectorAll('th'),function(x){x.classList.remove('sorted','desc')});th.classList.add('sorted');if(desc)th.classList.add('desc');var body=document.querySelector('tbody');rows.sort(function(a,b){var x=a.children[i],y=b.children[i],v=x.dataset.sort!==undefined?(+x.dataset.sort-+y.dataset.sort):x.textContent.localeCompare(y.textContent,undefined,{numeric:true});return desc?-v:v});rows.forEach(function(r){body.appendChild(r)})})});
+apply()})();
+'@
+
+    $html = @"
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>$(ConvertTo-HtmlText "$collection - $reportDeviceName")</title>
+<style>
+$style
+</style>
+</head>
+<body>
+<main>
+<header>
+<h1>OEM driver report: $(ConvertTo-HtmlText $collection)</h1>
+<p>$(ConvertTo-HtmlText $reportDeviceName)</p>
+</header>
+<section class="facts">
+$factHtml
+</section>
+<section class="stats">
+$($stats -join "`n")
+</section>
+<div class="tools">
+<input id="q" type="search" placeholder="Filter by device, class, version, INF or hardware ID">
+$filterButtons
+<span class="count" id="count"></span>
+</div>
+<div class="wrap">
+<table>
+<thead><tr><th>Status</th><th>Class</th><th>Manufacturer</th><th>Device</th><th>Version</th><th>Date</th><th>INF</th><th>Provider</th><th>Size</th><th>WinPE</th></tr></thead>
+<tbody>
+$($rowHtml -join "`n")
+</tbody>
+</table>
+</div>
+<footer>drivers.csv in this folder has the same rows plus the signer, device instance ID and export folder of each driver. Click a column heading to sort.</footer>
+</main>
+<script>
+$scriptJs
+</script>
+</body>
+</html>
+"@
+    Set-Content -Path (Join-Path $Path 'drivers.html') -Value $html -Encoding UTF8
 }
 
 $windowsVersion = Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction Stop
@@ -700,7 +814,7 @@ if ($exportedCount -gt 0) {
     if ($winpeCount -gt 0) {
         Write-ExportInfo 'WinPE drivers' "$(Format-ExportSize (Get-ExportFolderSize -Path $ExportWinPERoot)) $uiDot $ExportWinPERoot"
     }
-    Write-ExportInfo 'Report' 'drivers.md and drivers.csv in each folder above'
+    Write-ExportInfo 'Report' 'drivers.html and drivers.csv in each folder above'
 }
 Write-ExportInfo 'Log' $transcriptPath -Color DarkGray
 Write-Host ''

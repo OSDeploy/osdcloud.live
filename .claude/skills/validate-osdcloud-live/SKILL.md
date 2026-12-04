@@ -29,6 +29,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .claude\skills\validate-
 | Test/Repair/Update functions have `-Interactive` | The scripts call them that way, and the output contract depends on it. |
 | Test returns `[bool]` (with `-RunChecks`) | Repair functions and scripts branch on `$true`/`$false`. A Test that returned nothing broke the real-time clock check once already. |
 
+For `scripts/exportoem.ps1`, also run the exportoem skill's dry run (`.claude\skills\exportoem\scripts\Invoke-ExportOemDryRun.ps1`). It runs the driver export and both reports without admin rights, telemetry or Explorer.
+
 ## Extra things to look at by hand
 
 The script can't judge these, so read the diff for them:
