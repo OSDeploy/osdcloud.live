@@ -238,6 +238,65 @@ function Get-ExportFolderSize {
     return 0
 }
 
+function Write-ExportReport {
+    <#
+    Writes drivers.md (readable) and drivers.csv (for scripts and spreadsheets)
+    into an export folder. -WinPE limits the report to the drivers exported for WinPE.
+    #>
+    param (
+        [string]$Path,
+        [object[]]$Rows,
+        [switch]$WinPE
+    )
+    if (-not (Test-Path -Path $Path)) { return }
+    if ($WinPE) { $Rows = @($Rows | Where-Object { $_.WinPE -eq 'Yes' }) }
+    $Rows = @($Rows)
+    $exportedRows = @($Rows | Where-Object { $_.Status -eq 'Exported' })
+    $totalBytes = ($exportedRows | Measure-Object -Property SizeBytes -Sum).Sum
+    if (-not $totalBytes) { $totalBytes = 0 }
+
+    # CSV: every column, one row per driver
+    $Rows | Select-Object -Property * -ExcludeProperty SizeBytes |
+        Export-Csv -Path (Join-Path $Path 'drivers.csv') -NoTypeInformation -Encoding UTF8
+
+    # Markdown
+    function ConvertTo-MdCell { param($Value) (([string]$Value) -replace '\|', '\|' -replace '\r?\n', ' ').Trim() }
+    $collection = if ($WinPE) { 'WinPE drivers' } else { 'Windows drivers' }
+    $md = New-Object System.Collections.Generic.List[string]
+    $md.Add("# OEM driver report: $collection")
+    $md.Add('')
+    $md.Add('| | |')
+    $md.Add('|---|---|')
+    $md.Add("| Device | $(ConvertTo-MdCell $reportDeviceName) |")
+    $md.Add("| Manufacturer | $(ConvertTo-MdCell $deviceManufacturer) |")
+    $md.Add("| Model ID | $(ConvertTo-MdCell $deviceModelId) |")
+    $md.Add("| BIOS | $(ConvertTo-MdCell $computerInfo.BiosSMBIOSBIOSVersion) |")
+    $md.Add("| Windows | $windowsBuild $driverArchitecture |")
+    $md.Add("| Exported | $((Get-Date).ToString('yyyy-MM-dd HH:mm')) by $scriptName |")
+    $md.Add("| Drivers | $($exportedRows.Count) exported, $(Format-ExportSize $totalBytes) |")
+    $failedRows = @($Rows | Where-Object { $_.Status -like 'Failed*' })
+    if ($failedRows.Count -gt 0) {
+        $md.Add("| Failed | $($failedRows.Count) (see Status) |")
+    }
+    $skippedRows = @($Rows | Where-Object { $_.Status -like 'Skipped*' })
+    if ($skippedRows.Count -gt 0) {
+        $md.Add("| Not exported | $($skippedRows.Count) software drivers (listed with Status Skipped) |")
+    }
+    $md.Add('')
+    $md.Add('## Drivers')
+    $md.Add('')
+    $md.Add('| Class | Manufacturer | Device | Version | Date | INF | Provider | Size | WinPE | Status |')
+    $md.Add('|---|---|---|---|---|---|---|---:|---|---|')
+    foreach ($row in $Rows) {
+        $cells = @($row.Class, $row.Manufacturer, $row.Device, $row.Version, $row.Date, $row.Inf, $row.Provider, $row.Size, $row.WinPE, $row.Status) |
+            ForEach-Object { ConvertTo-MdCell $_ }
+        $md.Add('| ' + ($cells -join ' | ') + ' |')
+    }
+    $md.Add('')
+    $md.Add('drivers.csv has the same rows plus the signer, hardware ID, instance ID and export folder of each driver.')
+    Set-Content -Path (Join-Path $Path 'drivers.md') -Value $md -Encoding UTF8
+}
+
 $windowsVersion = Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction Stop
 if ([string]::IsNullOrWhiteSpace([string]$windowsVersion.CurrentBuildNumber) -or $null -eq $windowsVersion.UBR) {
     throw 'Unable to determine the Windows build and update revision.'
@@ -273,8 +332,9 @@ $ExportWinPERoot = Join-Path -Path (Join-Path -Path $ExportOEMRoot -ChildPath "w
 #=================================================
 # Device and destination
 Write-ExportSection 'Device'
-if ($deviceModel -like "$deviceManufacturer*") { Write-ExportInfo 'Model' $deviceModel }
-else { Write-ExportInfo 'Model' "$deviceManufacturer $deviceModel" }
+if ($deviceModel -like "$deviceManufacturer*") { $reportDeviceName = $deviceModel }
+else { $reportDeviceName = "$deviceManufacturer $deviceModel" }
+Write-ExportInfo 'Model' $reportDeviceName
 if ($deviceModelId) { Write-ExportInfo 'Model ID' $deviceModelId }
 Write-ExportInfo 'Windows' "$windowsBuild $uiDot $driverArchitecture"
 
@@ -346,17 +406,170 @@ $ExportClass = @(
     'USBDevice'
 )
 
-Write-ExportSection 'Drivers'
-Write-Host -ForegroundColor DarkGray "     $($devices.Count) connected devices $uiDot $($PnputilDevices.Count) use OEM drivers $uiDot " -NoNewline
-Write-Host -ForegroundColor Green 'WinPE' -NoNewline
-Write-Host -ForegroundColor DarkGray ' marks classes also exported for WinPE'
+#=================================================
+# Hardware or software
+# Only drivers for real hardware are exported. A driver is treated as software when:
+#   1. its device class only exists for software (components, software devices, audio effects)
+#   2. its device was created by software rather than found on a hardware bus (SWD\ or ROOT\)
+#   3. it is a HID package with no driver binary, which only renames a collection that
+#      Windows' in-box HID driver already runs (e.g. Logitech Download Assistant). This rule
+#      needs the package contents, so it is applied after the package is staged.
+$SoftwareClasses = @('SoftwareComponent', 'SoftwareDevice', 'AudioProcessingObject')
+function Get-SoftwareDriverReason {
+    param (
+        $Device
+    )
+    $enumerator = (([string]$Device.InstanceID) -split '\\')[0].ToUpper()
+    if ($SoftwareClasses -contains $Device.ClassName) { return "software class ($($Device.ClassName))" }
+    if ($enumerator -eq 'SWD') { return 'software-created device (SWD)' }
+    if ($enumerator -eq 'ROOT') { return 'virtual device (ROOT)' }
+    return $null
+}
+function Get-ExportDeviceInfo {
+    param (
+        $Device
+    )
+    #=================================================
+    # Normalize Manufacturer Name
+    $ManufacturerName = $Device.ManufacturerName -as [string]
+    if ([string]::IsNullOrWhiteSpace($ManufacturerName)) {
+        $ManufacturerName = 'Unknown'
+    }
+    $ManufacturerName = $ManufacturerName.Trim()
+    if ($ManufacturerName -match 'Dell' -or $Device.Description -match 'Dell') {
+        $ManufacturerName = 'Dell'
+    }
+    if ($ManufacturerName -match 'HP' -or $Device.Description -match 'HP') {
+        $ManufacturerName = 'HP'
+    }
+    if ($ManufacturerName -match 'Intel' -or $Device.Description -match 'Intel' -or $Device.InstanceID -match 'VEN_8086') {
+        $ManufacturerName = 'Intel'
+    }
+    if ($ManufacturerName -match 'Logitech' -or $Device.Description -match 'Logitech' -or $Device.InstanceID -match 'VID_046D') {
+        $ManufacturerName = 'Logitech'
+    }
+    if ($ManufacturerName -match 'Qualcomm|Snapdragon' -or $Device.Description -match 'Qualcomm|Snapdragon' -or $Device.InstanceID -match 'QCOM') {
+        $ManufacturerName = 'Qualcomm'
+    }
+    if ($ManufacturerName -match 'Realtek' -or $Device.Description -match 'Realtek' -or $Device.InstanceID -match 'VEN_10EC') {
+        $ManufacturerName = 'Realtek'
+    }
+    #=================================================
+    # Normalize Foldername
+    $FolderName = $Device.DeviceDescription -replace '[\\/:*?"<>|#]', ''
+    $FolderName = $FolderName -replace [regex]::Escape($ManufacturerName), ''
+    $FolderName = $FolderName -replace '\(standard system devices\)', ''
+    $FolderName = [regex]::Replace($FolderName, '\s*\(.*?\)\s*', ' ')
+    $FolderName = [regex]::Replace($FolderName, '\s+', ' ')
+    $FolderName = $FolderName.Trim()
+    #=================================================
+    # Display name without the repeated manufacturer, e.g. "Intel(R) Wi-Fi 6E" becomes "Wi-Fi 6E"
+    $DisplayName = ([string]$Device.DeviceDescription -replace "^\s*$([regex]::Escape($ManufacturerName))(\(R\)|\(TM\))?\s*", '').Trim()
+    if ([string]::IsNullOrWhiteSpace($DisplayName)) { $DisplayName = [string]$Device.DeviceDescription }
+    # Short manufacturer column, e.g. "Microsoft Corporation" becomes "Microsoft"
+    $DisplayManufacturer = ($ManufacturerName -replace ',?\s+(Corporation|Corp\.?|Inc\.?|Co\.,? Ltd\.?|Ltd\.?|Limited|GmbH)$', '').Trim()
+    if ($DisplayManufacturer.Length -gt 15) { $DisplayManufacturer = $DisplayManufacturer.Substring(0, 14) + [char]0x2026 }
+    #=================================================
+    # Driver details from WMI (property names do not change with the display language)
+    $signed = $signedByDevice[[string]$Device.InstanceID]
+    if (-not $signed -or $signed.InfName -ne $Device.DriverName) { $signed = $signedByInf[[string]$Device.DriverName] }
+    $DriverDate = ''
+    if ($signed.DriverDate) { $DriverDate = ([datetime]$signed.DriverDate).ToString('yyyy-MM-dd') }
+
+    [pscustomobject]@{
+        Device              = $Device
+        ManufacturerName    = $ManufacturerName
+        FolderName          = $FolderName
+        DisplayName         = $DisplayName
+        DisplayManufacturer = $DisplayManufacturer
+        Version             = [string]$signed.DriverVersion
+        Date                = $DriverDate
+        Provider            = [string]$signed.DriverProviderName
+        Signer              = [string]$signed.Signer
+        HardwareId          = [string]$signed.HardWareID
+        SoftwareReason      = Get-SoftwareDriverReason -Device $Device
+    }
+}
+function New-ExportReportRow {
+    param (
+        $Info,
+        [double]$SizeBytes,
+        [string]$WinPE,
+        [string]$Status
+    )
+    [pscustomobject]([ordered]@{
+            Class        = [string]$Info.Device.ClassName
+            Manufacturer = $Info.ManufacturerName
+            Device       = [string]$Info.Device.DeviceDescription
+            Version      = $Info.Version
+            Date         = $Info.Date
+            Inf          = [string]$Info.Device.DriverName
+            Provider     = $Info.Provider
+            Signer       = $Info.Signer
+            Size         = $(if ($SizeBytes -gt 0) { Format-ExportSize $SizeBytes } else { '' })
+            SizeBytes    = $SizeBytes
+            WinPE        = $WinPE
+            Status       = $Status
+            HardwareId   = $Info.HardwareId
+            InstanceId   = [string]$Info.Device.InstanceID
+            Folder       = $(if ($Status -eq 'Exported') { "$($Info.Device.ClassName)\$($Info.ManufacturerName) $($Info.FolderName)" } else { '' })
+        })
+}
+function Write-ExportDriverLine {
+    param (
+        $Info,
+        [string]$Glyph,
+        [System.ConsoleColor]$GlyphColor,
+        [string]$Detail,
+        [System.ConsoleColor]$DetailColor = 'DarkGray',
+        [System.ConsoleColor]$NameColor = 'Gray'
+    )
+    Write-Host -ForegroundColor $GlyphColor -NoNewline "  $Glyph  "
+    Write-Host -ForegroundColor DarkGray -NoNewline $Info.DisplayManufacturer.PadRight(16)
+    Write-Host -ForegroundColor $NameColor -NoNewline "$($Info.DisplayName.PadRight(42))  "
+    Write-Host -ForegroundColor $DetailColor $Detail
+}
 
 $exportedCount = 0
 $winpeCount = 0
 $failedDrivers = @()
+$reportRows = @()
+$uiSkip = [string][char]0x2013   # en dash
 
-if ($PnputilDevices.Count -gt 0) {
-    foreach ($classGroup in ($PnputilDevices | Group-Object -Property ClassName)) {
+$signedByDevice = @{}
+$signedByInf = @{}
+foreach ($signedDriver in @(Get-CimInstance -ClassName Win32_PnPSignedDriver -ErrorAction SilentlyContinue)) {
+    if ($signedDriver.DeviceID) { $signedByDevice[[string]$signedDriver.DeviceID] = $signedDriver }
+    if ($signedDriver.InfName -and -not $signedByInf.ContainsKey([string]$signedDriver.InfName)) {
+        $signedByInf[[string]$signedDriver.InfName] = $signedDriver
+    }
+}
+
+$DriverInfo = @($PnputilDevices | ForEach-Object { Get-ExportDeviceInfo -Device $_ })
+$HardwareInfo = @($DriverInfo | Where-Object { -not $_.SoftwareReason })
+$SoftwareInfo = @($DriverInfo | Where-Object { $_.SoftwareReason })
+
+Write-ExportSection 'Drivers'
+Write-Host -ForegroundColor DarkGray "     $($devices.Count) connected devices $uiDot $($PnputilDevices.Count) use OEM drivers $uiDot software drivers are listed at the end and not exported"
+Write-Host -ForegroundColor DarkGray -NoNewline '     '
+Write-Host -ForegroundColor Green -NoNewline 'WinPE'
+Write-Host -ForegroundColor DarkGray ' marks classes also exported for WinPE'
+
+if ($HardwareInfo.Count -gt 0) {
+    # Each export goes to its own empty staging folder first, so the size is right even when the
+    # destination already holds files, and pnputil runs once per driver instead of twice.
+    $StagingRoot = Join-Path -Path $env:TEMP -ChildPath "ExportOEM-staging-$PID"
+
+    # Replace this device's previous export so files from an earlier run (including software
+    # drivers that are no longer exported) are not mixed in. Only this device and build folder.
+    foreach ($previousRoot in @($ExportWinOSRoot, $ExportWinPERoot)) {
+        if (Test-Path -Path $previousRoot) {
+            Write-Host -ForegroundColor DarkGray "     Replacing the previous export in $previousRoot"
+            Remove-Item -Path $previousRoot -Recurse -Force -ErrorAction Stop
+        }
+    }
+
+    foreach ($classGroup in ($HardwareInfo | Group-Object -Property { $_.Device.ClassName })) {
         $isWinPEClass = $ExportClass -contains $classGroup.Name
         Write-Host ''
         Write-Host -ForegroundColor Cyan -NoNewline "  $($classGroup.Name)"
@@ -369,97 +582,96 @@ if ($PnputilDevices.Count -gt 0) {
             Write-Host ''
         }
 
-        foreach ($Device in $classGroup.Group) {
-            #=================================================
-            # Normalize Manufacturer Name
-            $ManufacturerName = $Device.ManufacturerName -as [string]
-            if ([string]::IsNullOrWhiteSpace($ManufacturerName)) {
-                $ManufacturerName = 'Unknown'
-            }
-            $ManufacturerName = $ManufacturerName.Trim()
-            if ($ManufacturerName -match 'Dell' -or $Device.Description -match 'Dell') {
-                $ManufacturerName = 'Dell'
-            }
-            if ($ManufacturerName -match 'HP' -or $Device.Description -match 'HP') {
-                $ManufacturerName = 'HP'
-            }
-            if ($ManufacturerName -match 'Intel' -or $Device.Description -match 'Intel' -or $Device.InstanceID -match 'VEN_8086') {
-                $ManufacturerName = 'Intel'
-            }
-            if ($ManufacturerName -match 'Logitech' -or $Device.Description -match 'Logitech' -or $Device.InstanceID -match 'VID_046D') {
-                $ManufacturerName = 'Logitech'
-            }
-            if ($ManufacturerName -match 'Qualcomm|Snapdragon' -or $Device.Description -match 'Qualcomm|Snapdragon' -or $Device.InstanceID -match 'QCOM') {
-                $ManufacturerName = 'Qualcomm'
-            }
-            if ($ManufacturerName -match 'Realtek' -or $Device.Description -match 'Realtek' -or $Device.InstanceID -match 'VEN_10EC') {
-                $ManufacturerName = 'Realtek'
-            }
-            #=================================================
-            # Normalize Foldername
-            $FolderName = $Device.DeviceDescription -replace '[\\/:*?"<>|#]', ''
-            $FolderName = $FolderName -replace [regex]::Escape($ManufacturerName), ''
-            $FolderName = $FolderName -replace '\(standard system devices\)', ''
-            $FolderName = [regex]::Replace($FolderName, '\s*\(.*?\)\s*', ' ')
-            $FolderName = [regex]::Replace($FolderName, '\s+', ' ')
-            $FolderName = $FolderName.Trim()
-            #=================================================
-            # Display name without the repeated manufacturer, e.g. "Intel(R) Wi-Fi 6E" becomes "Wi-Fi 6E"
-            $DisplayName = ([string]$Device.DeviceDescription -replace "^\s*$([regex]::Escape($ManufacturerName))(\(R\)|\(TM\))?\s*", '').Trim()
-            if ([string]::IsNullOrWhiteSpace($DisplayName)) { $DisplayName = [string]$Device.DeviceDescription }
-            # Short manufacturer column, e.g. "Microsoft Corporation" becomes "Microsoft"
-            $DisplayManufacturer = ($ManufacturerName -replace ',?\s+(Corporation|Corp\.?|Inc\.?|Co\.,? Ltd\.?|Ltd\.?|Limited|GmbH)$', '').Trim()
-            if ($DisplayManufacturer.Length -gt 15) { $DisplayManufacturer = $DisplayManufacturer.Substring(0, 14) + [char]0x2026 }
+        foreach ($Info in $classGroup.Group) {
+            $Device = $Info.Device
             $exportErrors = @()
             #=================================================
-            # Export WinOS Drivers
-            $ExportPath = "$ExportWinOSRoot\$($Device.ClassName)\$($ManufacturerName) $($FolderName)"
-            if (-not (Test-Path -Path $ExportPath)) {
-                New-Item -ItemType Directory -Path $ExportPath -Force | Out-Null
-            }
-            # Measure before and after: two devices can share one folder
-            $SizeBefore = Get-ExportFolderSize -Path $ExportPath
-            $null = & pnputil.exe /export-driver $Device.DriverName $ExportPath
-            if ($LASTEXITCODE -ne 0) { $exportErrors += "Windows export exit code $LASTEXITCODE" }
-            $DriverSize = (Get-ExportFolderSize -Path $ExportPath) - $SizeBefore
+            # Stage
+            $StagingPath = Join-Path -Path $StagingRoot -ChildPath $Device.DriverName
+            $null = New-Item -ItemType Directory -Path $StagingPath -Force
+            $null = & pnputil.exe /export-driver $Device.DriverName $StagingPath
+            if ($LASTEXITCODE -ne 0) { $exportErrors += "pnputil exit code $LASTEXITCODE" }
+            $DriverSize = Get-ExportFolderSize -Path $StagingPath
             #=================================================
-            # Export WinPE Drivers
-            if ($isWinPEClass) {
-                $ExportPath = "$ExportWinPERoot\$($Device.ClassName)\$($ManufacturerName) $($FolderName)"
-                if (-not (Test-Path -Path $ExportPath)) {
-                    New-Item -ItemType Directory -Path $ExportPath -Force | Out-Null
+            # Rule 3: HID package without a driver binary
+            if ($exportErrors.Count -eq 0 -and $Device.ClassName -eq 'HIDClass' -and
+                @(Get-ChildItem -Path $StagingPath -Recurse -Include '*.sys' -File -ErrorAction SilentlyContinue).Count -eq 0) {
+                $Info.SoftwareReason = 'HID package without a driver binary'
+                $SoftwareInfo += $Info
+                Write-ExportDriverLine -Info $Info -Glyph $uiSkip -GlyphColor DarkGray -NameColor DarkGray `
+                    -Detail "$($Device.DriverName) $uiDot software, not exported (no driver binary)"
+                Remove-Item -Path $StagingPath -Recurse -Force -ErrorAction SilentlyContinue
+                continue
+            }
+            #=================================================
+            # Copy to the Windows collection and, for WinPE classes, the WinPE collection
+            if ($exportErrors.Count -eq 0) {
+                $destinations = @("$ExportWinOSRoot\$($Device.ClassName)\$($Info.ManufacturerName) $($Info.FolderName)")
+                if ($isWinPEClass) {
+                    $destinations += "$ExportWinPERoot\$($Device.ClassName)\$($Info.ManufacturerName) $($Info.FolderName)"
                 }
-                $null = & pnputil.exe /export-driver $Device.DriverName $ExportPath
-                if ($LASTEXITCODE -ne 0) { $exportErrors += "WinPE export exit code $LASTEXITCODE" }
+                foreach ($ExportPath in $destinations) {
+                    try {
+                        $null = New-Item -ItemType Directory -Path $ExportPath -Force -ErrorAction Stop
+                        Copy-Item -Path (Join-Path -Path $StagingPath -ChildPath '*') -Destination $ExportPath -Recurse -Force -ErrorAction Stop
+                    }
+                    catch {
+                        $exportErrors += "copy to $ExportPath failed: $($_.Exception.Message)"
+                    }
+                }
             }
+            Remove-Item -Path $StagingPath -Recurse -Force -ErrorAction SilentlyContinue
             #=================================================
-            # Result line
+            # Result
             if ($exportErrors.Count -eq 0) {
                 $exportedCount++
                 if ($isWinPEClass) { $winpeCount++ }
-                Write-Host -ForegroundColor Green -NoNewline "  $uiCheck  "
-                $detail = "$($Device.DriverName) $uiDot $(Format-ExportSize $DriverSize)"
-                $detailColor = 'DarkGray'
+                $reportRows += New-ExportReportRow -Info $Info -SizeBytes $DriverSize -WinPE $(if ($isWinPEClass) { 'Yes' } else { 'No' }) -Status 'Exported'
+                $detail = "$($Device.DriverName) $uiDot $(if ($Info.Version) { "$($Info.Version) $uiDot " })$(Format-ExportSize $DriverSize)"
+                Write-ExportDriverLine -Info $Info -Glyph $uiCheck -GlyphColor Green -Detail $detail
             }
             else {
-                $failedDrivers += "$($Device.DriverName) $ManufacturerName $DisplayName"
-                Write-Host -ForegroundColor Red -NoNewline "  $uiCross  "
-                $detail = "$($Device.DriverName) $uiDot $($exportErrors -join ', ')"
-                $detailColor = 'Yellow'
+                $failedDrivers += "$($Device.DriverName) $($Info.ManufacturerName) $($Info.DisplayName)"
+                $reportRows += New-ExportReportRow -Info $Info -SizeBytes 0 -WinPE 'No' -Status "Failed: $($exportErrors -join ', ')"
+                Write-ExportDriverLine -Info $Info -Glyph $uiCross -GlyphColor Red -DetailColor Yellow `
+                    -Detail "$($Device.DriverName) $uiDot $($exportErrors -join ', ')"
             }
-            Write-Host -ForegroundColor DarkGray -NoNewline $DisplayManufacturer.PadRight(16)
-            Write-Host -ForegroundColor Gray -NoNewline "$($DisplayName.PadRight(42))  "
-            Write-Host -ForegroundColor $detailColor $detail
         }
     }
+    Remove-Item -Path $StagingRoot -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+#=================================================
+# Software drivers that were not exported
+$SoftwareFromRules = @($SoftwareInfo | Where-Object { $_.SoftwareReason -ne 'HID package without a driver binary' })
+if ($SoftwareFromRules.Count -gt 0) {
+    Write-Host ''
+    Write-Host -ForegroundColor DarkGray -NoNewline "  Software"
+    Write-Host -ForegroundColor DarkGray " $uiDot $($SoftwareFromRules.Count) not exported"
+    foreach ($Info in ($SoftwareFromRules | Sort-Object { $_.Device.ClassName }, DisplayName)) {
+        Write-ExportDriverLine -Info $Info -Glyph $uiSkip -GlyphColor DarkGray -NameColor DarkGray `
+            -Detail "$($Info.Device.DriverName) $uiDot $($Info.SoftwareReason)"
+    }
+}
+foreach ($Info in $SoftwareInfo) {
+    $reportRows += New-ExportReportRow -Info $Info -SizeBytes 0 -WinPE 'No' -Status "Skipped: $($Info.SoftwareReason)"
+}
+
+if ($PnputilDevices.Count -eq 0) {
+    Write-Host ''
+    Write-Host -ForegroundColor Yellow '     No OEM drivers were found on this device. Nothing was exported.'
+}
+elseif ($exportedCount -gt 0) {
     $PnputilDevices | Out-File -FilePath "$ExportWinOSRoot\pnputil.txt" -Encoding utf8
     if (Test-Path -Path $ExportWinPERoot) {
         $PnputilDevices | Out-File -FilePath "$ExportWinPERoot\pnputil.txt" -Encoding utf8
     }
+    Write-ExportReport -Path $ExportWinOSRoot -Rows $reportRows
+    Write-ExportReport -Path $ExportWinPERoot -Rows $reportRows -WinPE
 }
 else {
     Write-Host ''
-    Write-Host -ForegroundColor Yellow '     No OEM drivers were found on this device. Nothing was exported.'
+    Write-Host -ForegroundColor Yellow '     No hardware drivers were exported.'
 }
 #endregion
 #=================================================
@@ -472,6 +684,9 @@ Write-Host -NoNewline '  '
 Write-Host -ForegroundColor Green -NoNewline "$exportedCount exported"
 Write-Host -ForegroundColor DarkGray -NoNewline $separator
 Write-Host -ForegroundColor Green -NoNewline "$winpeCount for WinPE"
+if ($SoftwareInfo.Count -gt 0) {
+    Write-Host -ForegroundColor DarkGray -NoNewline "$separator$($SoftwareInfo.Count) software skipped"
+}
 if ($failedDrivers.Count -gt 0) {
     Write-Host -ForegroundColor DarkGray -NoNewline $separator
     Write-Host -ForegroundColor Red -NoNewline "$($failedDrivers.Count) failed"
@@ -485,6 +700,7 @@ if ($exportedCount -gt 0) {
     if ($winpeCount -gt 0) {
         Write-ExportInfo 'WinPE drivers' "$(Format-ExportSize (Get-ExportFolderSize -Path $ExportWinPERoot)) $uiDot $ExportWinPERoot"
     }
+    Write-ExportInfo 'Report' 'drivers.md and drivers.csv in each folder above'
 }
 Write-ExportInfo 'Log' $transcriptPath -Color DarkGray
 Write-Host ''

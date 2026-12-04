@@ -22,7 +22,19 @@ This repository contains the working files that support the osdcloud.live experi
 powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Invoke-Expression (Invoke-RestMethod -Uri 'https://exportoem.osdcloud.live')"
 ```
 
-The script enumerates connected devices with `pnputil.exe` and exports their installed OEM drivers with `pnputil.exe /export-driver`. It creates separate Windows and WinPE driver collections, organized by device class, manufacturer, and device description. WinPE exports are limited to driver classes selected for WinPE; the Windows collection includes the enumerated OEM drivers. Each collection also includes a `pnputil.txt` inventory.
+The script enumerates connected devices with `pnputil.exe` and exports their installed OEM drivers with `pnputil.exe /export-driver`. Only drivers for physical hardware are exported. A driver is treated as software, and is listed but not exported, when:
+
+- its device class is SoftwareComponent, SoftwareDevice or AudioProcessingObject;
+- its device was created by software rather than found on a hardware bus (instance ID starts with `SWD\` or `ROOT\`), such as virtual controllers, network printers and vendor services; or
+- it is a HIDClass package with no driver binary, which only renames a device that the in-box Windows HID driver already runs (for example Logitech Download Assistant).
+
+Each run replaces the previous export for the same device and Windows build, so the folders contain only the current drivers. It creates separate Windows and WinPE driver collections, organized by device class, manufacturer, and device description. WinPE exports are limited to driver classes selected for WinPE; the Windows collection includes the enumerated OEM drivers. Each collection also includes:
+
+- `drivers.md`: a readable report with the device, BIOS and Windows build, followed by one row per driver: class, manufacturer, device, driver version and date, INF name, provider, exported size, whether it is in the WinPE collection, and export status.
+- `drivers.csv`: the same rows plus the signer, hardware ID, device instance ID and export folder of each driver, for spreadsheets or scripts.
+- `pnputil.txt`: the raw `pnputil.exe` device inventory.
+
+The WinPE collection's reports list only the drivers exported for WinPE.
 
 ### Export destination
 
