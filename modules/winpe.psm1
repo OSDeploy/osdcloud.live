@@ -1438,6 +1438,44 @@ function Repair-WinpePackageManagement {
 #endregion
 
 #region WinpeNuGetPackageProvider
+function Get-WinpeNuGetProviderFile {
+    <#
+    Finds the NuGet provider without loading PackageManagement. Two places are possible:
+      - bundled with PackageManagement 1.4 and later (the highest installed version is the one loaded)
+      - bootstrapped by Install-PackageProvider into ProviderAssemblies\nuget\<version>
+    Returns Path and Version, or nothing. The version is read from the assembly metadata, which
+    does not load the assembly.
+    #>
+    $localAppData = $env:LOCALAPPDATA
+    if ([string]::IsNullOrWhiteSpace($localAppData)) { $localAppData = "$env:UserProfile\AppData\Local" }
+    $candidates = @()
+
+    $module = Get-Module -Name PackageManagement -ListAvailable -ErrorAction SilentlyContinue |
+        Sort-Object Version -Descending | Select-Object -First 1
+    if ($module) {
+        # WinPE runs Windows PowerShell (fullclr); PowerShell 7 loads the coreclr build
+        if ($PSVersionTable.PSEdition -eq 'Core') { $bundled = 'coreclr\netstandard2.0' } else { $bundled = 'fullclr' }
+        $candidates += Join-Path -Path $module.ModuleBase -ChildPath "$bundled\Microsoft.PackageManagement.NuGetProvider.dll"
+    }
+    foreach ($root in @("$env:ProgramFiles\PackageManagement\ProviderAssemblies\nuget", "$localAppData\PackageManagement\ProviderAssemblies\nuget")) {
+        if (Test-Path -Path $root) {
+            $candidates += @(Get-ChildItem -Path $root -Recurse -Filter 'Microsoft.PackageManagement.NuGetProvider.dll' -File -ErrorAction SilentlyContinue |
+                    Sort-Object FullName -Descending | ForEach-Object { $_.FullName })
+        }
+    }
+    foreach ($path in $candidates) {
+        if (Test-Path -Path $path) {
+            try {
+                $version = [System.Reflection.AssemblyName]::GetAssemblyName($path).Version
+            }
+            catch {
+                $version = (Get-Item -Path $path).VersionInfo.FileVersion
+            }
+            return [pscustomobject]@{ Path = $path; Version = $version }
+        }
+    }
+}
+
 function Test-WinpeNuGetPackageProvider {
     [CmdletBinding()]
     param (
@@ -1453,14 +1491,14 @@ function Test-WinpeNuGetPackageProvider {
     if (-not (Get-Module -Name PackageManagement -ListAvailable)) {
         $reason = 'not installed (requires PackageManagement)'
     }
-    elseif (-not (Get-Command -Name Get-PackageProvider -ErrorAction SilentlyContinue)) {
-        $reason = 'not installed (Get-PackageProvider is unavailable)'
-    }
     elseif ($executionPolicy -ne 'Bypass' -and $executionPolicy -ne 'Unrestricted') {
         $reason = "not installed (requires execution policy Bypass, current $executionPolicy)"
     }
     else {
-        $provider = Get-PackageProvider -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq 'NuGet' }
+        # Look for the provider assembly on disk instead of calling Get-PackageProvider.
+        # Get-PackageProvider loads every provider, including PowerShellGet, which creates
+        # Documents\WindowsPowerShell\Scripts, so a test run would change what it reports on.
+        $provider = Get-WinpeNuGetProviderFile
         if ($provider) {
             $success = $true
         }
@@ -1743,8 +1781,30 @@ function Test-WinpePSGalleryTrust {
         $detail = "not trusted (requires execution policy Bypass, current $executionPolicy)"
     }
     else {
-        $PowerShellGallery = Get-PSRepository -Name PSGallery -ErrorAction SilentlyContinue
-        if (-not $PowerShellGallery) {
+        # Read PowerShellGet's repository file instead of calling Get-PSRepository. Loading
+        # PowerShellGet creates Documents\WindowsPowerShell\Scripts\InstalledScriptInfos, so a
+        # test run would change the User shell folders result it had just reported.
+        $localAppData = $env:LOCALAPPDATA
+        if ([string]::IsNullOrWhiteSpace($localAppData)) { $localAppData = "$env:UserProfile\AppData\Local" }
+        $repositoryFile = Join-Path -Path $localAppData -ChildPath 'Microsoft\Windows\PowerShell\PowerShellGet\PSRepositories.xml'
+        $PowerShellGallery = $null
+        $repositories = $null
+        if (Test-Path -Path $repositoryFile) {
+            try {
+                $repositories = Import-Clixml -Path $repositoryFile -ErrorAction Stop
+            }
+            catch {
+                $repositories = $null
+            }
+        }
+        if ($repositories -and $repositories.Contains('PSGallery')) {
+            $PowerShellGallery = $repositories['PSGallery']
+        }
+        if (-not (Test-Path -Path $repositoryFile)) {
+            # PowerShellGet registers PSGallery as Untrusted the first time it loads
+            $detail = 'not configured (PowerShellGet defaults to Untrusted)'
+        }
+        elseif (-not $PowerShellGallery) {
             $detail = 'repository not registered'
         }
         elseif ($PowerShellGallery.InstallationPolicy -eq 'Trusted') {

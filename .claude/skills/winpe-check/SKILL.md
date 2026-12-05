@@ -40,6 +40,7 @@ function Test-WinpeThing {
 ```
 
 - Always return a `[bool]`, interactive or not. Repair functions and the scripts branch on it.
+- **Read only.** `test.osdcloud.live` must not change the environment it reports on, so a Test function never writes files, the registry or services, and never loads PowerShellGet or PackageManagement. Loading PowerShellGet creates `Documents\WindowsPowerShell\Scripts`. That made a test run report the User shell folders as missing and then create them a few seconds later. Watch for commands that load a module as a side effect: `Get-PSRepository`, `Get-PackageProvider`, `Find-Module`, and even `Get-Command <command from an unloaded module>`. Read the state from disk instead, as `Test-WinpePSGalleryTrust` (PSRepositories.xml) and `Test-WinpeNuGetPackageProvider` (`Get-WinpeNuGetProviderFile`) do. `Get-Module -ListAvailable`, `Test-Path`, `Get-ItemProperty`, `Get-Service`, `Get-CimInstance` and `Import-Clixml` are fine. The validation script enforces this, including through any helper functions a Test calls.
 - With `-Interactive`, write exactly one `Write-WinpeResult` line. Each call is recorded and counted in the summary, so two calls would count the item twice. Put extra lines in `-Hint` (a string array, shown indented under the detail).
 - **Choosing the status:**
   - `Pass`: everything is fine.

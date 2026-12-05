@@ -27,6 +27,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .claude\skills\validate-
 | Module is ASCII only | The module is fetched with `irm` and run with `iex`. Any glyph is built from `[char]0x2713` and similar codes, so encoding can never garble it. |
 | Every called `*-Winpe*`/`winpe-*` command exists | The scripts and the module ship separately. A rename in one breaks the other. |
 | Test/Repair/Update functions have `-Interactive` | The scripts call them that way, and the output contract depends on it. |
+| Test functions and the device summary are read-only (also checked through helpers they call), and running them doesn't load PowerShellGet or PackageManagement (with `-RunChecks`) | `test.osdcloud.live` must report the environment without changing it. Loading PowerShellGet once created the very folder the User shell folders check had just reported missing. |
 | Test returns `[bool]` (with `-RunChecks`) | Repair functions and scripts branch on `$true`/`$false`. A Test that returned nothing broke the real-time clock check once already. |
 
 For `scripts/exportoem.ps1`, also run the exportoem skill's dry run (`.claude\skills\exportoem\scripts\Invoke-ExportOemDryRun.ps1`). It runs the driver export and both reports without admin rights, telemetry or Explorer.

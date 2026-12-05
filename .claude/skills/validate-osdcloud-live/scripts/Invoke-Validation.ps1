@@ -101,6 +101,47 @@ foreach ($function in $moduleFunctions | Where-Object { $_.Name -match '^Test-Wi
 }
 #endregion
 
+#region 4b. Test functions are read-only
+# test.osdcloud.live must not change the environment it reports on. Walk every Test-Winpe*
+# function and the device summary, follow the module functions they call, and flag commands
+# that write state or load PowerShellGet/PackageManagement providers (PowerShellGet creates
+# Documents\WindowsPowerShell\Scripts when it loads).
+$writeCommands = @(
+    'New-Item', 'Set-Item', 'Remove-Item', 'Move-Item', 'Copy-Item', 'Rename-Item',
+    'New-ItemProperty', 'Set-ItemProperty', 'Remove-ItemProperty',
+    'Set-Content', 'Add-Content', 'Clear-Content', 'Out-File', 'Export-Clixml', 'Export-Csv', 'Expand-Archive',
+    'Set-ExecutionPolicy', 'Set-Service', 'Start-Service', 'Stop-Service', 'Restart-Service', 'Set-Date',
+    'Import-Module', 'Install-Module', 'Install-Script', 'Install-PackageProvider', 'Import-PackageProvider',
+    'Get-PackageProvider', 'Get-Package', 'Find-Package', 'Find-Module', 'Find-Script',
+    'Get-PSRepository', 'Set-PSRepository', 'Register-PSRepository',
+    'Start-BitsTransfer', 'Invoke-WinpeDownload', 'Install-WinpeGalleryPackage'
+)
+$functionTable = @{}
+foreach ($function in $moduleFunctions) { $functionTable[$function.Name] = $function }
+$readOnlyRoots = @($moduleFunctions | Where-Object { $_.Name -match '^Test-Winpe' -or $_.Name -eq 'Write-WinpeDeviceSummary' })
+foreach ($root in $readOnlyRoots) {
+    $visited = @{}
+    $queue = New-Object System.Collections.Generic.Queue[object]
+    $queue.Enqueue($root)
+    while ($queue.Count -gt 0) {
+        $current = $queue.Dequeue()
+        if ($visited.ContainsKey($current.Name)) { continue }
+        $visited[$current.Name] = $true
+        foreach ($command in $current.Body.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true)) {
+            $name = $command.GetCommandName()
+            if (-not $name) { continue }
+            $via = if ($current.Name -ne $root.Name) { " (via $($current.Name))" } else { '' }
+            if ($writeCommands -contains $name -or $name -match '^(Repair|Update)-Winpe|^winpe-') {
+                $failures.Add("$($root.Name) is not read-only: calls $name$via at line $($command.Extent.StartLineNumber)")
+            }
+            elseif ($functionTable.ContainsKey($name)) {
+                $queue.Enqueue($functionTable[$name])
+            }
+        }
+    }
+}
+#endregion
+
 #region 5. Read-only run
 if ($RunChecks) {
     Write-Host ''
@@ -122,6 +163,12 @@ if ($RunChecks) {
     }
     Write-WinpeSummary
     Write-Host 'Failures above are expected on a full Windows machine; they describe this PC, not the code.'
+    # Loading either module writes to disk (PowerShellGet creates Documents\WindowsPowerShell\Scripts)
+    foreach ($moduleName in 'PowerShellGet', 'PackageManagement') {
+        if (Get-Module -Name $moduleName) {
+            $failures.Add("Running the Test-Winpe* functions loaded $moduleName; a test run must not change the environment")
+        }
+    }
 }
 #endregion
 
