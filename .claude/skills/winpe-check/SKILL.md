@@ -15,7 +15,7 @@ Every item that `test.osdcloud.live`, `repair.osdcloud.live` and `deploy.osdclou
 
 ## Checks that differ per PowerShell engine
 
-Windows PowerShell 5.1 and PowerShell 7 keep separate settings, and `test.osdcloud.live` reports each installed engine in its own section ("Windows PowerShell 5.1", then "PowerShell 7.x.x", or a `pwsh.exe not installed (optional)` info line). The per-engine items are the execution policy, the PowerShell folders (`Documents\WindowsPowerShell` or `Documents\PowerShell`, `Program Files\...\Scripts`), the CurrentUser profile paths and `profile.ps1` in the engine's home.
+Windows PowerShell 5.1 and PowerShell 7 keep separate settings, and `test.osdcloud.live` reports each installed engine in its own section ("Windows PowerShell 5.1", then "PowerShell 7.x.x", or a `pwsh.exe not installed (optional)` info line). The per-engine items are the execution policy, the PowerShell folders (`Documents\WindowsPowerShell` or `Documents\PowerShell`, `Program Files\...\Scripts`), and the CurrentUser profile paths. The OSD `profile.ps1` (AllUsersAllHosts) is only required for Windows PowerShell, so it is checked in the 5.1 section only.
 
 - `Get-WinpePowerShellEngine` returns one object per installed engine (`Key`, `Label`, `Name`, `Version`, `Home`, `Path`, `FolderName`, `IsCore`, `IsCurrent`, `Installed`), Windows PowerShell first. `-Current` gives the running engine, and `-IncludeMissing` adds PowerShell 7 with `Installed = $false`.
 - A per-engine check takes an untyped `$Engine` parameter, defaults it to `Get-WinpePowerShellEngine -Current`, and passes it on to every Test call in its Repair. The scripts call it inside the `foreach ($engine in @(Get-WinpePowerShellEngine -IncludeMissing))` loop.

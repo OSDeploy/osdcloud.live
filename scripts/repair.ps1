@@ -226,7 +226,10 @@ if ($deploymentPhase -eq 'WinPE') {
         Repair-WinpeExecutionPolicyBypass -Engine $engine -Interactive
         Repair-WinpePowerShellFolders -Engine $engine -Interactive
         Repair-WinpePowerShellProfilePaths -Engine $engine -Interactive
-        Repair-WinpePowerShellProfile -Engine $engine -Interactive
+        if (-not $engine.IsCore) {
+            # The OSD profile.ps1 is only required for Windows PowerShell
+            Repair-WinpePowerShellProfile -Interactive
+        }
     }
     Write-WinpeSection 'Time'
     Repair-WinpeRealTimeClockUTC -Interactive

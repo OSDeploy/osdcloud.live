@@ -1386,17 +1386,18 @@ function Repair-WinpePowerShellProfilePaths {
 
 #region WinpePowerShellProfile
 function Test-WinpePowerShellProfile {
+    <#
+    The OSD profile block is only required for Windows PowerShell 5.1, so this always checks
+    profile.ps1 in the Windows PowerShell home, whichever engine runs it. PowerShell 7 needs none.
+    #>
     [CmdletBinding()]
     param (
-        # An engine from Get-WinpePowerShellEngine. Defaults to the running engine.
-        $Engine,
-
         [System.Management.Automation.SwitchParameter]
         $Interactive
     )
     #=================================================
     # Requirements
-    if (-not $Engine) { $Engine = Get-WinpePowerShellEngine -Current }
+    $Engine = Get-WinpePowerShellEngine | Where-Object { $_.Key -eq 'Desktop' } | Select-Object -First 1
     $profilePath = Join-Path -Path $Engine.Home -ChildPath 'profile.ps1'
     #=================================================
     # Test
@@ -1426,24 +1427,22 @@ function Test-WinpePowerShellProfile {
 }
 
 function Repair-WinpePowerShellProfile {
+    # Windows PowerShell 5.1 only, see Test-WinpePowerShellProfile
     [CmdletBinding()]
     param (
-        # An engine from Get-WinpePowerShellEngine. Defaults to the running engine.
-        $Engine,
-
         [System.Management.Automation.SwitchParameter]
         $Interactive
     )
     #=================================================
     # Requirements
-    if (-not $Engine) { $Engine = Get-WinpePowerShellEngine -Current }
+    $Engine = Get-WinpePowerShellEngine | Where-Object { $_.Key -eq 'Desktop' } | Select-Object -First 1
     #=================================================
     # Test
-    $results = Test-WinpePowerShellProfile -Engine $Engine
+    $results = Test-WinpePowerShellProfile
     #=================================================
     # Success
     if ($results -eq $true) {
-        if ($Interactive) { $null = Test-WinpePowerShellProfile -Engine $Engine -Interactive }
+        if ($Interactive) { $null = Test-WinpePowerShellProfile -Interactive }
         return
     }
     #=================================================
@@ -1494,10 +1493,10 @@ $registryPath | ForEach-Object {
     #=================================================
     # Test Again
     if ($Interactive) {
-        $results = Test-WinpePowerShellProfile -Engine $Engine -Interactive
+        $results = Test-WinpePowerShellProfile -Interactive
     }
     else {
-        $results = Test-WinpePowerShellProfile -Engine $Engine
+        $results = Test-WinpePowerShellProfile
     }
     #=================================================
 }
