@@ -9,9 +9,19 @@ Every item that `test.osdcloud.live`, `repair.osdcloud.live` and `deploy.osdclou
 
 ## Where things run
 
-- **Environment:** Windows PowerShell 5.1 in WinPE, as SYSTEM, on `X:`. Avoid PowerShell 7 syntax. Don't assume `$env:LOCALAPPDATA` or `$env:APPDATA` exist (WinPE may not set them, which is why the module builds paths from `$env:UserProfile`). Plenty of cmdlets and WMI classes may be missing, so query them inside `try`, or with `-ErrorAction SilentlyContinue`, and return `$false` instead of crashing.
+- **Environment:** WinPE, as SYSTEM, on `X:`. Windows PowerShell 5.1 is always there and is the default. PowerShell 7 is optional, and the scripts may run in either, so write 5.1 syntax that also works in 7. Don't assume `$env:LOCALAPPDATA` or `$env:APPDATA` exist (WinPE may not set them, which is why the module builds paths from `$env:UserProfile`). Plenty of cmdlets and WMI classes may be missing, so query them inside `try`, or with `-ErrorAction SilentlyContinue`, and return `$false` instead of crashing.
 - **How the module loads:** with `Invoke-Expression (Invoke-RestMethod <raw github main URL>)`, not `Import-Module`. Functions land in the caller's scope, and `$script:` variables resolve there too. A new script-wide variable must be initialized at the top of the module, the way `$script:WinpeResults` is.
 - **ASCII only:** the module must stay ASCII. For glyphs use `$script:WinpeGlyph`, `$script:WinpeDot` and `$script:WinpeRule`, or build them with `[char]0x....`.
+
+## Checks that differ per PowerShell engine
+
+Windows PowerShell 5.1 and PowerShell 7 keep separate settings, and `test.osdcloud.live` reports each installed engine in its own section ("Windows PowerShell 5.1", then "PowerShell 7.x.x", or a `pwsh.exe not installed (optional)` info line). The per-engine items are the execution policy, the PowerShell folders (`Documents\WindowsPowerShell` or `Documents\PowerShell`, `Program Files\...\Scripts`), the CurrentUser profile paths and `profile.ps1` in the engine's home.
+
+- `Get-WinpePowerShellEngine` returns one object per installed engine (`Key`, `Label`, `Name`, `Version`, `Home`, `Path`, `FolderName`, `IsCore`, `IsCurrent`, `Installed`), Windows PowerShell first. `-Current` gives the running engine, and `-IncludeMissing` adds PowerShell 7 with `Installed = $false`.
+- A per-engine check takes an untyped `$Engine` parameter, defaults it to `Get-WinpePowerShellEngine -Current`, and passes it on to every Test call in its Repair. The scripts call it inside the `foreach ($engine in @(Get-WinpePowerShellEngine -IncludeMissing))` loop.
+- Never judge the other engine by the running session. `Get-ExecutionPolicy`, `$PROFILE` and `$PSHOME` only describe the engine that runs the script. For the other engine, read what it stores, as `Get-WinpeExecutionPolicy` does (registry ShellIds for 5.1, `powershell.config.json` for 7, Group Policy for both). A setting that only exists in a live session can't be repaired for the other engine, so report it as `Warn` (see `Test-WinpePowerShellProfilePaths`).
+- Package management (PackageManagement, PowerShellGet, the NuGet provider, nuget.exe and PSGallery) is checked for Windows PowerShell whichever engine runs. Use `Get-WinpeWindowsPowerShellModule -Name` rather than `Get-Module -ListAvailable`, because PowerShell 7 has its own copies in `$PSHOME\Modules`. Use `Get-WinpeWindowsPowerShellPolicy` for an execution policy precondition.
+- The summary lists each failure with its section, so the same label in two engine sections stays unambiguous.
 
 ## The Test function
 

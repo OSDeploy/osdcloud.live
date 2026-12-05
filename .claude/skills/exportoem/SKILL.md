@@ -40,7 +40,7 @@ Real runs need elevation and write gigabytes. Use the bundled dry run instead. I
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .claude\skills\exportoem\scripts\Invoke-ExportOemDryRun.ps1 -ScriptPath scripts\exportoem.ps1 -KeepOutput
 ```
 
-Run it with `pwsh` as well. Users run exportoem from PowerShell 7 too, while WinPE scripts only ever run on 5.1.
+Run it with `pwsh` as well. Users run exportoem from PowerShell 7 too.
 
 To check the HTML report visually, screenshot it with headless Edge, then view the PNG:
 

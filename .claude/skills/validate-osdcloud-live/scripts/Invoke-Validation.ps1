@@ -10,7 +10,8 @@
        function has an -Interactive switch.
     5. With -RunChecks: loads the local module and runs the device summary and every
        Test-Winpe* function with -Interactive. Nothing is repaired or changed.
-    Run it with Windows PowerShell 5.1 (powershell.exe), the same engine WinPE uses.
+    Run it with Windows PowerShell 5.1 (powershell.exe), the default engine in WinPE, and also
+    with pwsh.exe, since PowerShell 7 is optional in WinPE and the scripts may run there.
 .EXAMPLE
     powershell.exe -NoProfile -ExecutionPolicy Bypass -File .claude\skills\validate-osdcloud-live\scripts\Invoke-Validation.ps1 -RepoRoot . -RunChecks
 #>
@@ -28,7 +29,7 @@ $modulePath = Join-Path $RepoRoot 'modules\winpe.psm1'
 
 Write-Host "PowerShell $($PSVersionTable.PSVersion) ($($PSVersionTable.PSEdition))"
 if ($PSVersionTable.PSVersion.Major -ne 5) {
-    Write-Host -ForegroundColor Yellow 'Warning: WinPE runs Windows PowerShell 5.1. Run this with powershell.exe for an accurate result.'
+    Write-Host -ForegroundColor Yellow 'Note: Windows PowerShell 5.1 is the WinPE default. Run this with powershell.exe as well.'
 }
 
 #region 1. Parse
@@ -149,16 +150,33 @@ if ($RunChecks) {
     Invoke-Expression -Command (Get-Content -Raw -Path $modulePath)
     Write-WinpeDeviceSummary
     Write-WinpeSection 'All Test-Winpe* functions'
+    # Functions with an -Engine parameter run once per installed engine (Windows PowerShell 5.1
+    # and, when installed, PowerShell 7), the way the scripts call them
+    $engines = @(Get-WinpePowerShellEngine)
     foreach ($function in $moduleFunctions | Where-Object { $_.Name -match '^Test-Winpe' }) {
-        try {
-            $result = & $function.Name -Interactive
-            $last = @($result)[-1]
-            if ($last -isnot [bool]) {
-                $failures.Add("$($function.Name) -Interactive returned [$($last.GetType().Name)] instead of [bool]")
-            }
+        $parameters = @()
+        if ($function.Body.ParamBlock) {
+            $parameters = @($function.Body.ParamBlock.Parameters | ForEach-Object { $_.Name.VariablePath.UserPath })
         }
-        catch {
-            $failures.Add("$($function.Name) threw: $($_.Exception.Message)")
+        if ($parameters -contains 'Engine') { $runs = $engines } else { $runs = @($null) }
+        foreach ($engine in $runs) {
+            $label = $function.Name
+            try {
+                if ($engine) {
+                    $label = "$($function.Name) -Engine $($engine.Key)"
+                    $result = & $function.Name -Engine $engine -Interactive
+                }
+                else {
+                    $result = & $function.Name -Interactive
+                }
+                $last = @($result)[-1]
+                if ($last -isnot [bool]) {
+                    $failures.Add("$label -Interactive returned [$($last.GetType().Name)] instead of [bool]")
+                }
+            }
+            catch {
+                $failures.Add("$label threw: $($_.Exception.Message)")
+            }
         }
     }
     Write-WinpeSummary
