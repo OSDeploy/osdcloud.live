@@ -220,12 +220,21 @@ if ($deploymentPhase -eq 'WinPE') {
     Write-WinpeSection 'Network'
     $null = Test-WinpeInternetConnection -Interactive
     Write-WinpeSection 'PowerShell environment'
-    Repair-WinpeExecutionPolicyBypass -Interactive
     Repair-WinpeUserShellFolders -Interactive
     Repair-WinpeRegistryEnvironment -Interactive
     Repair-WinpeSessionEnvironment -Interactive
-    Repair-WinpePowerShellProfilePaths -Interactive
-    Repair-WinpePowerShellProfile -Interactive
+    # Windows PowerShell 5.1 is always in WinPE, PowerShell 7 is optional. Each has its own settings.
+    foreach ($engine in @(Get-WinpePowerShellEngine -IncludeMissing)) {
+        Write-WinpeSection $engine.Name
+        if (-not $engine.Installed) {
+            Write-WinpeResult Info 'pwsh.exe' 'not installed (optional)'
+            continue
+        }
+        Repair-WinpeExecutionPolicyBypass -Engine $engine -Interactive
+        Repair-WinpePowerShellFolders -Engine $engine -Interactive
+        Repair-WinpePowerShellProfilePaths -Engine $engine -Interactive
+        Repair-WinpePowerShellProfile -Engine $engine -Interactive
+    }
     Write-WinpeSection 'Time'
     Repair-WinpeRealTimeClockUTC -Interactive
     Repair-WinpeTimeService -Interactive

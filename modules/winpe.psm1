@@ -43,6 +43,7 @@ $script:WinpeRule = [string][char]0x2500     # box drawing horizontal
 $script:WinpeWidth = 72
 $script:WinpeLabelWidth = 30
 $script:WinpeResults = New-Object -TypeName System.Collections.Generic.List[object]
+$script:WinpeSection = ''
 
 function Write-WinpeSection {
     [CmdletBinding()]
@@ -51,6 +52,9 @@ function Write-WinpeSection {
         [string]
         $Title
     )
+    # Results are recorded with the section they appear in, so the summary can tell apart
+    # items that appear in more than one section (one per PowerShell engine)
+    $script:WinpeSection = $Title
     $ruleLength = [math]::Max(3, $script:WinpeWidth - $Title.Length - 3)
     Write-Host ''
     Write-Host -ForegroundColor Cyan -NoNewline "  $Title "
@@ -101,9 +105,10 @@ function Write-WinpeResult {
     }
     if (-not $NoRecord -and $Status -ne 'Info') {
         $script:WinpeResults.Add([pscustomobject]@{
-                Status = $Status
-                Name   = $Name
-                Detail = $Detail
+                Status  = $Status
+                Name    = $Name
+                Detail  = $Detail
+                Section = $script:WinpeSection
             })
     }
 }
@@ -194,7 +199,11 @@ function Write-WinpeSummary {
     if ($failed -gt 0) {
         foreach ($item in ($script:WinpeResults | Where-Object { $_.Status -eq 'Fail' })) {
             Write-Host -ForegroundColor DarkGray -NoNewline "  $($script:WinpeGlyph.Fail) "
-            Write-Host -ForegroundColor Gray $item.Name
+            Write-Host -ForegroundColor Gray -NoNewline $item.Name
+            if ($item.Section) {
+                Write-Host -ForegroundColor DarkGray -NoNewline "$separator$($item.Section)"
+            }
+            Write-Host ''
         }
         if ($NextStep) {
             Write-Host -ForegroundColor DarkGray -NoNewline '  Next  '
@@ -365,6 +374,232 @@ function Invoke-WinpeWebProbe {
 }
 #endregion
 
+#region PowerShell engines
+$script:WinpeCorePolicyName = 'Microsoft.PowerShell:ExecutionPolicy'
+
+function Get-WinpePowerShellEngine {
+    <#
+    WinPE always has Windows PowerShell 5.1 (powershell.exe). PowerShell 7 (pwsh.exe) is optional.
+    The two engines keep separate settings: execution policy, profile paths, profile.ps1 and the
+    PowerShell folders (Documents\WindowsPowerShell or Documents\PowerShell, Program Files\...).
+    Returns one object per installed engine, Windows PowerShell first, whichever engine is running.
+      -Current         only the running engine
+      -IncludeMissing  also return PowerShell 7 (Installed = $false) when it is not installed
+    #>
+    [CmdletBinding()]
+    param (
+        [System.Management.Automation.SwitchParameter]
+        $Current,
+
+        [System.Management.Automation.SwitchParameter]
+        $IncludeMissing
+    )
+    $isCore = ($PSVersionTable.PSEdition -eq 'Core')
+    #=================================================
+    # Windows PowerShell 5.1
+    $desktopHome = "$env:SystemRoot\System32\WindowsPowerShell\v1.0"
+    if ($isCore) {
+        $desktopVersion = (Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\PowerShell\3\PowerShellEngine' -Name PowerShellVersion -ErrorAction SilentlyContinue).PowerShellVersion
+        if (-not $desktopVersion) { $desktopVersion = '5.1' }
+        $desktopInstalled = Test-Path -Path "$desktopHome\powershell.exe"
+    }
+    else {
+        $desktopHome = $PSHOME
+        $desktopVersion = [string]$PSVersionTable.PSVersion
+        $desktopInstalled = $true
+    }
+    $desktop = [pscustomobject]@{
+        Key        = 'Desktop'
+        Label      = 'Windows PowerShell'
+        Name       = 'Windows PowerShell 5.1'
+        Version    = [string]$desktopVersion
+        Home       = $desktopHome
+        Path       = Join-Path -Path $desktopHome -ChildPath 'powershell.exe'
+        FolderName = 'WindowsPowerShell'
+        IsCore     = $false
+        IsCurrent  = (-not $isCore)
+        Installed  = [bool]$desktopInstalled
+    }
+    #=================================================
+    # PowerShell 7 (optional)
+    $coreHome = $null
+    $coreVersion = $null
+    if ($isCore) {
+        $coreHome = $PSHOME
+        $coreVersion = [string]$PSVersionTable.PSVersion
+    }
+    else {
+        $pwsh = Get-Item -Path "$env:ProgramFiles\PowerShell\7\pwsh.exe" -ErrorAction SilentlyContinue
+        if (-not $pwsh) {
+            $pwsh = Get-ChildItem -Path "$env:ProgramFiles\PowerShell\*\pwsh.exe" -ErrorAction SilentlyContinue |
+                Sort-Object FullName -Descending | Select-Object -First 1
+        }
+        if ($pwsh) {
+            $coreHome = $pwsh.DirectoryName
+            # ProductVersion is '7.4.6 SHA: ...'
+            $coreVersion = (([string]$pwsh.VersionInfo.ProductVersion) -split ' ')[0]
+            if (-not $coreVersion) { $coreVersion = [string]$pwsh.VersionInfo.FileVersion }
+        }
+    }
+    if ($coreHome) { $coreName = "PowerShell $coreVersion" } else { $coreName = 'PowerShell 7' }
+    $core = [pscustomobject]@{
+        Key        = 'Core'
+        Label      = 'PowerShell 7'
+        Name       = $coreName
+        Version    = $coreVersion
+        Home       = $coreHome
+        Path       = $(if ($coreHome) { Join-Path -Path $coreHome -ChildPath 'pwsh.exe' })
+        FolderName = 'PowerShell'
+        IsCore     = $true
+        IsCurrent  = $isCore
+        Installed  = [bool]$coreHome
+    }
+    #=================================================
+    foreach ($engine in @($desktop, $core)) {
+        if ($Current) {
+            if ($engine.IsCurrent) { $engine }
+        }
+        elseif ($engine.Installed -or $IncludeMissing) {
+            $engine
+        }
+    }
+}
+
+function Get-WinpeJsonValue {
+    # Reads one top-level value from a JSON file, or nothing
+    [CmdletBinding()]
+    param (
+        [string]
+        $Path,
+
+        [string]
+        $Name
+    )
+    if ([string]::IsNullOrWhiteSpace($Path) -or -not (Test-Path -Path $Path)) { return }
+    try {
+        $json = Get-Content -Path $Path -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+        if ($json) { $json.$Name }
+    }
+    catch {
+    }
+}
+
+function Set-WinpeJsonValue {
+    # Sets one top-level value in a JSON file and keeps the rest of the file
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory = $true)]
+        [string]
+        $Path,
+
+        [Parameter(Mandatory = $true)]
+        [string]
+        $Name,
+
+        $Value
+    )
+    $json = $null
+    if (Test-Path -Path $Path) {
+        $json = Get-Content -Path $Path -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+    }
+    if (-not $json) { $json = New-Object -TypeName psobject }
+    $json | Add-Member -MemberType NoteProperty -Name $Name -Value $Value -Force
+    $text = $json | ConvertTo-Json -Depth 10
+    [System.IO.File]::WriteAllText($Path, $text, (New-Object -TypeName System.Text.UTF8Encoding -ArgumentList $false))
+}
+
+function Get-WinpeExecutionPolicy {
+    <#
+    Returns the effective execution policy of an engine (Policy) and the scope it comes from (Scope).
+    The running engine answers with Get-ExecutionPolicy. The other engine's policy is read from where
+    it stores it, in the same order of precedence, without starting it:
+      Windows PowerShell  Group Policy, HKCU then HKLM ShellIds\Microsoft.PowerShell, default Restricted
+      PowerShell 7        Group Policy (PowerShellCore), the CurrentUser then the $PSHOME
+                          powershell.config.json, default RemoteSigned
+    #>
+    [CmdletBinding()]
+    param (
+        $Engine
+    )
+    if (-not $Engine) { $Engine = Get-WinpePowerShellEngine -Current }
+    if ($Engine.IsCurrent) {
+        $policy = [string](Get-ExecutionPolicy -ErrorAction Stop)
+        $scope = 'Default'
+        foreach ($item in @(Get-ExecutionPolicy -List -ErrorAction SilentlyContinue)) {
+            if ([string]$item.ExecutionPolicy -ne 'Undefined') {
+                $scope = [string]$item.Scope
+                break
+            }
+        }
+        return [pscustomobject]@{ Policy = $policy; Scope = $scope }
+    }
+    if ($Engine.IsCore) {
+        $policyKey = 'SOFTWARE\Policies\Microsoft\PowerShellCore'
+    }
+    else {
+        $policyKey = 'SOFTWARE\Policies\Microsoft\Windows\PowerShell'
+    }
+    foreach ($hive in @(@('HKLM', 'MachinePolicy'), @('HKCU', 'UserPolicy'))) {
+        $gpo = Get-ItemProperty -Path "$($hive[0]):\$policyKey" -ErrorAction SilentlyContinue
+        if ($gpo -and $null -ne $gpo.EnableScripts) {
+            if ($gpo.EnableScripts -eq 1 -and $gpo.ExecutionPolicy) { $policy = [string]$gpo.ExecutionPolicy } else { $policy = 'Restricted' }
+            return [pscustomobject]@{ Policy = $policy; Scope = $hive[1] }
+        }
+    }
+    if ($Engine.IsCore) {
+        $documents = [Environment]::GetFolderPath('MyDocuments')
+        if ($documents) {
+            $policy = Get-WinpeJsonValue -Path "$documents\PowerShell\powershell.config.json" -Name $script:WinpeCorePolicyName
+            if ($policy) { return [pscustomobject]@{ Policy = [string]$policy; Scope = 'CurrentUser' } }
+        }
+        $policy = Get-WinpeJsonValue -Path "$($Engine.Home)\powershell.config.json" -Name $script:WinpeCorePolicyName
+        if ($policy) { return [pscustomobject]@{ Policy = [string]$policy; Scope = 'LocalMachine' } }
+        return [pscustomobject]@{ Policy = 'RemoteSigned'; Scope = 'Default' }
+    }
+    foreach ($hive in @(@('HKCU', 'CurrentUser'), @('HKLM', 'LocalMachine'))) {
+        $policy = (Get-ItemProperty -Path "$($hive[0]):\SOFTWARE\Microsoft\PowerShell\1\ShellIds\Microsoft.PowerShell" -Name ExecutionPolicy -ErrorAction SilentlyContinue).ExecutionPolicy
+        if ($policy) { return [pscustomobject]@{ Policy = [string]$policy; Scope = $hive[1] } }
+    }
+    [pscustomobject]@{ Policy = 'Restricted'; Scope = 'Default' }
+}
+
+function Get-WinpeWindowsPowerShellModule {
+    <#
+    Lists a module the way Windows PowerShell 5.1 finds it, whichever engine runs this.
+    OSDCloud's package management (PackageManagement, PowerShellGet, NuGet, PSGallery) is checked
+    for Windows PowerShell. PowerShell 7 has its own copies in $PSHOME\Modules.
+    #>
+    [CmdletBinding()]
+    param (
+        [Parameter(Mandatory = $true)]
+        [string]
+        $Name
+    )
+    $roots = @(
+        "$env:UserProfile\Documents\WindowsPowerShell\Modules",
+        "$env:ProgramFiles\WindowsPowerShell\Modules",
+        "$env:SystemRoot\System32\WindowsPowerShell\v1.0\Modules"
+    )
+    foreach ($root in $roots) {
+        $path = Join-Path -Path $root -ChildPath $Name
+        if (Test-Path -Path $path) {
+            Get-Module -ListAvailable -Name $path -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+function Get-WinpeWindowsPowerShellPolicy {
+    # Execution policy of Windows PowerShell, for the package management checks
+    $desktop = Get-WinpePowerShellEngine | Where-Object { $_.Key -eq 'Desktop' } | Select-Object -First 1
+    try {
+        (Get-WinpeExecutionPolicy -Engine $desktop).Policy
+    }
+    catch {
+        'Unknown'
+    }
+}
+#endregion
+
 #region Device Summary
 function Write-WinpeDeviceSummary {
     <#
@@ -460,7 +695,18 @@ function Write-WinpeDeviceSummary {
     }
     if ($env:SystemDrive -eq 'X:') { $osText = "WinPE $osText" }
     Write-WinpeInfo 'Windows' "$osText$dot$($env:PROCESSOR_ARCHITECTURE)"
-    Write-WinpeInfo 'PowerShell' ([string]$PSVersionTable.PSVersion)
+    foreach ($engine in @(Get-WinpePowerShellEngine -IncludeMissing)) {
+        if (-not $engine.Installed) {
+            Write-WinpeInfo $engine.Label 'not installed (optional)' -Color DarkGray
+            continue
+        }
+        if ($engine.IsCurrent) {
+            Write-WinpeInfo $engine.Label "$($engine.Version)${dot}running this script"
+        }
+        else {
+            Write-WinpeInfo $engine.Label "$($engine.Version)$dot$($engine.Path)"
+        }
+    }
     Write-WinpeInfo 'Local time' "$((Get-Date).ToString('yyyy-MM-dd HH:mm:ss'))$dot$([System.TimeZoneInfo]::Local.Id)"
 
     $adapters = @(Get-WinpeCimInstance -ClassName Win32_NetworkAdapterConfiguration -Filter 'IPEnabled = TRUE')
@@ -604,27 +850,37 @@ function Test-WinpeNetworkTime {
 function Test-WinpeExecutionPolicyBypass {
     [CmdletBinding()]
     param (
+        # An engine from Get-WinpePowerShellEngine. Defaults to the running engine.
+        $Engine,
+
         [System.Management.Automation.SwitchParameter]
         $Interactive
     )
     #=================================================
+    # Requirements
+    if (-not $Engine) { $Engine = Get-WinpePowerShellEngine -Current }
+    #=================================================
     # Test
     try {
-        $executionPolicy = Get-ExecutionPolicy -ErrorAction Stop
+        $state = Get-WinpeExecutionPolicy -Engine $Engine
     }
     catch {
         Write-WinpeError -Name $MyInvocation.MyCommand.Name -ErrorRecord $_
         throw
     }
-    $success = ($executionPolicy -eq 'Bypass')
+    $success = ($state.Policy -eq 'Bypass')
     #=================================================
     # Results
     if ($Interactive) {
         if ($success) {
-            Write-WinpeResult Pass 'Execution policy' 'Bypass'
+            Write-WinpeResult Pass 'Execution policy' "Bypass $($script:WinpeDot) $($state.Scope)"
         }
         else {
-            Write-WinpeResult Fail 'Execution policy' "$executionPolicy (expected Bypass)"
+            $hint = @()
+            if ($state.Scope -match 'Policy$') {
+                $hint += 'Set by Group Policy, so it cannot be repaired here'
+            }
+            Write-WinpeResult Fail 'Execution policy' "$($state.Policy) (expected Bypass) $($script:WinpeDot) $($state.Scope)" -Hint $hint
         }
     }
     return $success
@@ -633,23 +889,42 @@ function Test-WinpeExecutionPolicyBypass {
 function Repair-WinpeExecutionPolicyBypass {
     [CmdletBinding()]
     param (
+        # An engine from Get-WinpePowerShellEngine. Defaults to the running engine.
+        $Engine,
+
         [System.Management.Automation.SwitchParameter]
         $Interactive
     )
     #=================================================
+    # Requirements
+    if (-not $Engine) { $Engine = Get-WinpePowerShellEngine -Current }
+    #=================================================
     # Test
-    $results = Test-WinpeExecutionPolicyBypass
+    $results = Test-WinpeExecutionPolicyBypass -Engine $Engine
     #=================================================
     # Success
     if ($results -eq $true) {
-        if ($Interactive) { $null = Test-WinpeExecutionPolicyBypass -Interactive }
+        if ($Interactive) { $null = Test-WinpeExecutionPolicyBypass -Engine $Engine -Interactive }
         return
     }
     #=================================================
     # Repair
-    if ($Interactive) { Write-WinpeResult Repair 'Execution policy' 'Setting to Bypass' }
+    if ($Interactive) { Write-WinpeResult Repair 'Execution policy' 'Setting LocalMachine to Bypass' }
     try {
-        Set-ExecutionPolicy -ExecutionPolicy Bypass -Force -ErrorAction Stop
+        if ($Engine.IsCurrent) {
+            Set-ExecutionPolicy -ExecutionPolicy Bypass -Force -ErrorAction Stop
+        }
+        elseif ($Engine.IsCore) {
+            # PowerShell 7 keeps the LocalMachine policy in $PSHOME\powershell.config.json
+            Set-WinpeJsonValue -Path "$($Engine.Home)\powershell.config.json" -Name $script:WinpeCorePolicyName -Value 'Bypass'
+        }
+        else {
+            $registryPath = 'HKLM:\SOFTWARE\Microsoft\PowerShell\1\ShellIds\Microsoft.PowerShell'
+            if (-not (Test-Path -Path $registryPath)) {
+                $null = New-Item -Path $registryPath -Force -ErrorAction Stop
+            }
+            Set-ItemProperty -Path $registryPath -Name ExecutionPolicy -Value 'Bypass' -Force -ErrorAction Stop
+        }
     }
     catch {
         Write-WinpeError -Name $MyInvocation.MyCommand.Name -ErrorRecord $_
@@ -658,10 +933,10 @@ function Repair-WinpeExecutionPolicyBypass {
     #=================================================
     # Test Again
     if ($Interactive) {
-        $results = Test-WinpeExecutionPolicyBypass -Interactive
+        $results = Test-WinpeExecutionPolicyBypass -Engine $Engine -Interactive
     }
     else {
-        $results = Test-WinpeExecutionPolicyBypass
+        $results = Test-WinpeExecutionPolicyBypass -Engine $Engine
     }
     #=================================================
 }
@@ -669,13 +944,11 @@ function Repair-WinpeExecutionPolicyBypass {
 
 #region WinpeUserShellFolders
 function Get-WinpeUserShellFolderList {
+    # Folders every engine needs. The PowerShell folders are per engine, see Get-WinpePowerShellFolderList.
     @(
-        "$env:ProgramFiles\WindowsPowerShell\Scripts",
         "$env:UserProfile\AppData\Local",
         "$env:UserProfile\AppData\Roaming",
-        "$env:UserProfile\Desktop",
-        "$env:UserProfile\Documents\WindowsPowerShell",
-        "$env:SystemRoot\system32\WindowsPowerShell\v1.0\Scripts"
+        "$env:UserProfile\Desktop"
     )
 }
 function Test-WinpeUserShellFolders {
@@ -743,6 +1016,95 @@ function Repair-WinpeUserShellFolders {
     }
     else {
         $results = Test-WinpeUserShellFolders
+    }
+    #=================================================
+}
+#endregion
+
+#region WinpePowerShellFolders
+function Get-WinpePowerShellFolderList {
+    # Scripts and user folders of one engine (WindowsPowerShell for 5.1, PowerShell for 7)
+    param (
+        $Engine
+    )
+    if (-not $Engine) { $Engine = Get-WinpePowerShellEngine -Current }
+    $folders = @(
+        "$env:ProgramFiles\$($Engine.FolderName)\Scripts",
+        "$env:UserProfile\Documents\$($Engine.FolderName)"
+    )
+    if (-not $Engine.IsCore) {
+        $folders += "$env:SystemRoot\system32\WindowsPowerShell\v1.0\Scripts"
+    }
+    $folders
+}
+function Test-WinpePowerShellFolders {
+    [CmdletBinding()]
+    param (
+        # An engine from Get-WinpePowerShellEngine. Defaults to the running engine.
+        $Engine,
+
+        [System.Management.Automation.SwitchParameter]
+        $Interactive
+    )
+    #=================================================
+    # Requirements
+    $requiredFolders = @(Get-WinpePowerShellFolderList -Engine $Engine)
+    #=================================================
+    # Test
+    $missingFolders = @($requiredFolders | Where-Object { -not (Test-Path -Path $_) })
+    $success = ($missingFolders.Count -eq 0)
+    #=================================================
+    # Results
+    if ($Interactive) {
+        $present = $requiredFolders.Count - $missingFolders.Count
+        if ($success) {
+            Write-WinpeResult Pass 'PowerShell folders' "$present of $($requiredFolders.Count) present"
+        }
+        else {
+            Write-WinpeResult Fail 'PowerShell folders' "$present of $($requiredFolders.Count) present, missing:" -Hint $missingFolders
+        }
+    }
+    return $success
+    #=================================================
+}
+function Repair-WinpePowerShellFolders {
+    [CmdletBinding()]
+    param (
+        # An engine from Get-WinpePowerShellEngine. Defaults to the running engine.
+        $Engine,
+
+        [System.Management.Automation.SwitchParameter]
+        $Interactive
+    )
+    #=================================================
+    # Test
+    $results = Test-WinpePowerShellFolders -Engine $Engine
+    #=================================================
+    # Success
+    if ($results -eq $true) {
+        if ($Interactive) { $null = Test-WinpePowerShellFolders -Engine $Engine -Interactive }
+        return
+    }
+    #=================================================
+    # Repair
+    $missingFolders = @(Get-WinpePowerShellFolderList -Engine $Engine | Where-Object { -not (Test-Path -Path $_) })
+    if ($Interactive) { Write-WinpeResult Repair 'PowerShell folders' "Creating $($missingFolders.Count) folder(s)" }
+    foreach ($item in $missingFolders) {
+        try {
+            $null = New-Item -Path $item -ItemType Directory -Force -ErrorAction Stop
+        }
+        catch {
+            Write-WinpeError -Name $MyInvocation.MyCommand.Name -ErrorRecord $_
+            throw
+        }
+    }
+    #=================================================
+    # Test Again
+    if ($Interactive) {
+        $results = Test-WinpePowerShellFolders -Engine $Engine -Interactive
+    }
+    else {
+        $results = Test-WinpePowerShellFolders -Engine $Engine
     }
     #=================================================
 }
@@ -923,33 +1285,56 @@ function Repair-WinpeSessionEnvironment {
 
 #region WinpePowerShellProfilePaths
 function Test-WinpePowerShellProfilePaths {
+    <#
+    The running engine is checked through $PROFILE, which repair can correct for this session.
+    Another engine works out $PROFILE from the Documents folder each time it starts, so for that
+    engine this checks where Documents resolves to. Repair cannot change that from here, so it is
+    a warning.
+    #>
     [CmdletBinding()]
     param (
+        # An engine from Get-WinpePowerShellEngine. Defaults to the running engine.
+        $Engine,
+
         [System.Management.Automation.SwitchParameter]
         $Interactive
     )
     #=================================================
     # Requirements
-    $expectedAllHosts = "$Home\Documents\WindowsPowerShell\profile.ps1"
-    $expectedCurrentHost = "$Home\Documents\WindowsPowerShell\Microsoft.PowerShell_profile.ps1"
+    if (-not $Engine) { $Engine = Get-WinpePowerShellEngine -Current }
+    $profileFolder = "$Home\Documents\$($Engine.FolderName)"
+    $expectedAllHosts = "$profileFolder\profile.ps1"
+    $expectedCurrentHost = "$profileFolder\Microsoft.PowerShell_profile.ps1"
     #=================================================
     # Test
     $mismatch = @()
-    if ($PROFILE.CurrentUserAllHosts -ne $expectedAllHosts) {
-        $mismatch += "CurrentUserAllHosts = [$($PROFILE.CurrentUserAllHosts)]"
+    if ($Engine.IsCurrent) {
+        if ($PROFILE.CurrentUserAllHosts -ne $expectedAllHosts) {
+            $mismatch += "CurrentUserAllHosts = [$($PROFILE.CurrentUserAllHosts)]"
+        }
+        if ($PROFILE.CurrentUserCurrentHost -ne $expectedCurrentHost) {
+            $mismatch += "CurrentUserCurrentHost = [$($PROFILE.CurrentUserCurrentHost)]"
+        }
     }
-    if ($PROFILE.CurrentUserCurrentHost -ne $expectedCurrentHost) {
-        $mismatch += "CurrentUserCurrentHost = [$($PROFILE.CurrentUserCurrentHost)]"
+    else {
+        $documents = [Environment]::GetFolderPath('MyDocuments')
+        if ($documents -ne "$Home\Documents") {
+            $mismatch += "Documents resolves to [$documents], expected [$Home\Documents]"
+            $mismatch += "$($Engine.Name) sets `$PROFILE when it starts. Run repair from $($Engine.Label) to fix it for that session."
+        }
     }
     $success = ($mismatch.Count -eq 0)
     #=================================================
     # Results
     if ($Interactive) {
         if ($success) {
-            Write-WinpeResult Pass 'Profile paths (CurrentUser)' "$Home\Documents\WindowsPowerShell"
+            Write-WinpeResult Pass 'Profile paths (CurrentUser)' $profileFolder
+        }
+        elseif ($Engine.IsCurrent) {
+            Write-WinpeResult Fail 'Profile paths (CurrentUser)' 'not configured' -Hint $mismatch
         }
         else {
-            Write-WinpeResult Fail 'Profile paths (CurrentUser)' 'not configured' -Hint $mismatch
+            Write-WinpeResult Warn 'Profile paths (CurrentUser)' 'not configured' -Hint $mismatch
         }
     }
     return $success
@@ -959,34 +1344,41 @@ function Test-WinpePowerShellProfilePaths {
 function Repair-WinpePowerShellProfilePaths {
     [CmdletBinding()]
     param (
+        # An engine from Get-WinpePowerShellEngine. Defaults to the running engine.
+        $Engine,
+
         [System.Management.Automation.SwitchParameter]
         $Interactive
     )
     #=================================================
-    # Test
-    $results = Test-WinpePowerShellProfilePaths
+    # Requirements
+    if (-not $Engine) { $Engine = Get-WinpePowerShellEngine -Current }
     #=================================================
-    # Success
-    if ($results -eq $true) {
-        if ($Interactive) { $null = Test-WinpePowerShellProfilePaths -Interactive }
+    # Test
+    $results = Test-WinpePowerShellProfilePaths -Engine $Engine
+    #=================================================
+    # Success, or another engine (its $PROFILE cannot be set from this session)
+    if ($results -eq $true -or -not $Engine.IsCurrent) {
+        if ($Interactive) { $null = Test-WinpePowerShellProfilePaths -Engine $Engine -Interactive }
         return
     }
     #=================================================
     # Repair
-    if ($Interactive) { Write-WinpeResult Repair 'Profile paths (CurrentUser)' "Pointing `$PROFILE at $Home\Documents" }
-    if ($PROFILE.CurrentUserAllHosts -ne "$Home\Documents\WindowsPowerShell\profile.ps1") {
-        $PROFILE.CurrentUserAllHosts = "$Home\Documents\WindowsPowerShell\profile.ps1"
+    $profileFolder = "$Home\Documents\$($Engine.FolderName)"
+    if ($Interactive) { Write-WinpeResult Repair 'Profile paths (CurrentUser)' "Pointing `$PROFILE at $profileFolder" }
+    if ($PROFILE.CurrentUserAllHosts -ne "$profileFolder\profile.ps1") {
+        $PROFILE.CurrentUserAllHosts = "$profileFolder\profile.ps1"
     }
-    if ($PROFILE.CurrentUserCurrentHost -ne "$Home\Documents\WindowsPowerShell\Microsoft.PowerShell_profile.ps1") {
-        $PROFILE.CurrentUserCurrentHost = "$Home\Documents\WindowsPowerShell\Microsoft.PowerShell_profile.ps1"
+    if ($PROFILE.CurrentUserCurrentHost -ne "$profileFolder\Microsoft.PowerShell_profile.ps1") {
+        $PROFILE.CurrentUserCurrentHost = "$profileFolder\Microsoft.PowerShell_profile.ps1"
     }
     #=================================================
     # Test Again
     if ($Interactive) {
-        $results = Test-WinpePowerShellProfilePaths -Interactive
+        $results = Test-WinpePowerShellProfilePaths -Engine $Engine -Interactive
     }
     else {
-        $results = Test-WinpePowerShellProfilePaths
+        $results = Test-WinpePowerShellProfilePaths -Engine $Engine
     }
     #=================================================
 }
@@ -996,19 +1388,23 @@ function Repair-WinpePowerShellProfilePaths {
 function Test-WinpePowerShellProfile {
     [CmdletBinding()]
     param (
+        # An engine from Get-WinpePowerShellEngine. Defaults to the running engine.
+        $Engine,
+
         [System.Management.Automation.SwitchParameter]
         $Interactive
     )
     #=================================================
     # Requirements
-    $profilePath = Join-Path -Path $PSHome -ChildPath 'profile.ps1'
+    if (-not $Engine) { $Engine = Get-WinpePowerShellEngine -Current }
+    $profilePath = Join-Path -Path $Engine.Home -ChildPath 'profile.ps1'
     #=================================================
     # Test
     $success = $false
     $reason = 'profile.ps1 does not exist'
     if (Test-Path -Path $profilePath) {
         $existingContent = Get-Content -Path $profilePath -Raw -ErrorAction Stop
-        if ($existingContent -match 'OSD PowerShell Profile') {
+        if ($existingContent -match 'OSDCloudBoot PowerShell Profile') {
             $success = $true
         }
         else {
@@ -1032,22 +1428,28 @@ function Test-WinpePowerShellProfile {
 function Repair-WinpePowerShellProfile {
     [CmdletBinding()]
     param (
+        # An engine from Get-WinpePowerShellEngine. Defaults to the running engine.
+        $Engine,
+
         [System.Management.Automation.SwitchParameter]
         $Interactive
     )
     #=================================================
+    # Requirements
+    if (-not $Engine) { $Engine = Get-WinpePowerShellEngine -Current }
+    #=================================================
     # Test
-    $results = Test-WinpePowerShellProfile
+    $results = Test-WinpePowerShellProfile -Engine $Engine
     #=================================================
     # Success
     if ($results -eq $true) {
-        if ($Interactive) { $null = Test-WinpePowerShellProfile -Interactive }
+        if ($Interactive) { $null = Test-WinpePowerShellProfile -Engine $Engine -Interactive }
         return
     }
     #=================================================
     # Repair
     $winpePowerShellProfile = @'
-# OSD PowerShell Profile
+# OSDCloudBoot PowerShell Profile
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 $registryPath = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment'
 $registryPath | ForEach-Object {
@@ -1060,8 +1462,8 @@ $registryPath | ForEach-Object {
 }
 '@
     if ($Interactive) { Write-WinpeResult Repair 'Profile (AllUsersAllHosts)' 'Writing OSD profile block' }
-    $profileDir = $PSHome
-    $profilePath = Join-Path -Path $PSHome -ChildPath 'profile.ps1'
+    $profileDir = $Engine.Home
+    $profilePath = Join-Path -Path $Engine.Home -ChildPath 'profile.ps1'
 
     try {
         if (Test-Path -Path $profilePath) {
@@ -1070,7 +1472,7 @@ $registryPath | ForEach-Object {
             # Removing NUL characters recovers a block that was appended that way before.
             $existingContent = [string](Get-Content -Path $profilePath -Raw -ErrorAction Stop)
             $existingContent = $existingContent -replace "`0", ''
-            if ($existingContent -match 'OSD PowerShell Profile') {
+            if ($existingContent -match 'OSDCloudBoot PowerShell Profile') {
                 $newContent = $existingContent
             }
             else {
@@ -1092,10 +1494,10 @@ $registryPath | ForEach-Object {
     #=================================================
     # Test Again
     if ($Interactive) {
-        $results = Test-WinpePowerShellProfile -Interactive
+        $results = Test-WinpePowerShellProfile -Engine $Engine -Interactive
     }
     else {
-        $results = Test-WinpePowerShellProfile
+        $results = Test-WinpePowerShellProfile -Engine $Engine
     }
     #=================================================
 }
@@ -1383,7 +1785,7 @@ function Test-WinpePackageManagement {
     )
     #=================================================
     # Test
-    $installedModule = Get-Module -Name PackageManagement -ListAvailable
+    $installedModule = Get-WinpeWindowsPowerShellModule -Name PackageManagement
     $success = [bool]$installedModule
     #=================================================
     # Results
@@ -1450,12 +1852,11 @@ function Get-WinpeNuGetProviderFile {
     if ([string]::IsNullOrWhiteSpace($localAppData)) { $localAppData = "$env:UserProfile\AppData\Local" }
     $candidates = @()
 
-    $module = Get-Module -Name PackageManagement -ListAvailable -ErrorAction SilentlyContinue |
+    $module = Get-WinpeWindowsPowerShellModule -Name PackageManagement |
         Sort-Object Version -Descending | Select-Object -First 1
     if ($module) {
-        # WinPE runs Windows PowerShell (fullclr); PowerShell 7 loads the coreclr build
-        if ($PSVersionTable.PSEdition -eq 'Core') { $bundled = 'coreclr\netstandard2.0' } else { $bundled = 'fullclr' }
-        $candidates += Join-Path -Path $module.ModuleBase -ChildPath "$bundled\Microsoft.PackageManagement.NuGetProvider.dll"
+        # Windows PowerShell loads the fullclr build
+        $candidates += Join-Path -Path $module.ModuleBase -ChildPath 'fullclr\Microsoft.PackageManagement.NuGetProvider.dll'
     }
     foreach ($root in @("$env:ProgramFiles\PackageManagement\ProviderAssemblies\nuget", "$localAppData\PackageManagement\ProviderAssemblies\nuget")) {
         if (Test-Path -Path $root) {
@@ -1487,12 +1888,12 @@ function Test-WinpeNuGetPackageProvider {
     $success = $false
     $reason = $null
     $provider = $null
-    $executionPolicy = Get-ExecutionPolicy -ErrorAction SilentlyContinue
-    if (-not (Get-Module -Name PackageManagement -ListAvailable)) {
+    $executionPolicy = Get-WinpeWindowsPowerShellPolicy
+    if (-not (Get-WinpeWindowsPowerShellModule -Name PackageManagement)) {
         $reason = 'not installed (requires PackageManagement)'
     }
     elseif ($executionPolicy -ne 'Bypass' -and $executionPolicy -ne 'Unrestricted') {
-        $reason = "not installed (requires execution policy Bypass, current $executionPolicy)"
+        $reason = "not installed (requires Windows PowerShell execution policy Bypass, current $executionPolicy)"
     }
     else {
         # Look for the provider assembly on disk instead of calling Get-PackageProvider.
@@ -1644,7 +2045,7 @@ function Test-WinpePackageManagementVersion {
     )
     #=================================================
     # Test
-    $allModules = Get-Module -Name PackageManagement -ListAvailable | Sort-Object Version -Descending
+    $allModules = Get-WinpeWindowsPowerShellModule -Name PackageManagement | Sort-Object Version -Descending
     $installedModule = $allModules | Where-Object { $_.Version -ge [version]'1.4.8.1' }
     $success = [bool]$installedModule
     #=================================================
@@ -1709,7 +2110,7 @@ function Test-WinpePowerShellGetVersion {
     )
     #=================================================
     # Test
-    $allModules = Get-Module -Name PowerShellGet -ListAvailable | Sort-Object Version -Descending
+    $allModules = Get-WinpeWindowsPowerShellModule -Name PowerShellGet | Sort-Object Version -Descending
     $installedModule = $allModules | Where-Object { $_.Version -ge [version]'2.2.5' }
     $success = [bool]$installedModule
     #=================================================
@@ -1776,9 +2177,9 @@ function Test-WinpePSGalleryTrust {
     # Test
     $success = $false
     $detail = $null
-    $executionPolicy = Get-ExecutionPolicy -ErrorAction SilentlyContinue
+    $executionPolicy = Get-WinpeWindowsPowerShellPolicy
     if ($executionPolicy -ne 'Bypass' -and $executionPolicy -ne 'Unrestricted') {
-        $detail = "not trusted (requires execution policy Bypass, current $executionPolicy)"
+        $detail = "not trusted (requires Windows PowerShell execution policy Bypass, current $executionPolicy)"
     }
     else {
         # Read PowerShellGet's repository file instead of calling Get-PSRepository. Loading
